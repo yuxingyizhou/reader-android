@@ -1,0 +1,58 @@
+name: Reader Android APK
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  debug:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Prepare Android SDK
+        run: sdkmanager 'platforms;android-36' 'build-tools;35.0.0' 'platform-tools'
+
+      - name: Assemble and verify
+        run: |
+          ./gradlew --no-daemon lintDebug assembleDebug
+          mkdir -p artifacts/android
+          cp app/build/outputs/apk/debug/app-debug.apk artifacts/android/Reader-0.1.0-debug.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose artifacts/android/Reader-0.1.0-debug.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Reader-0.1.0-debug
+          path: artifacts/android/Reader-0.1.0-debug.apk
+          if-no-files-found: error
+
+      - name: Android emulator smoke test
+        run: |
+          test -e /dev/kvm
+          sudo chmod a+rw /dev/kvm
+          sdkmanager 'emulator' 'system-images;android-35;google_apis;x86_64'
+          echo no | avdmanager create avd --force --name reader-smoke --package 'system-images;android-35;google_apis;x86_64'
+          "$ANDROID_HOME/emulator/emulator" -avd reader-smoke -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > /tmp/reader-emulator.log 2>&1 &
+          trap 'adb emu kill || true' EXIT
+          timeout 240 sh -c 'adb wait-for-device; until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 3; done'
+          adb shell input keyevent 82
+          adb install artifacts/android/Reader-0.1.0-debug.apk
+          adb shell am start -W -n top.yuxingyizhou.reader.debug/top.yuxingyizhou.reader.MainActivity
+          for attempt in $(seq 1 12); do
+            adb shell uiautomator dump /sdcard/reader-ui.xml >/dev/null || true
+            adb pull /sdcard/reader-ui.xml /tmp/reader-ui.xml >/dev/null 2>&1 || true
+            if grep -q '我的书架\|书库展示\|添加 / 导入书籍' /tmp/reader-ui.xml; then
+              echo 'Reader bookshelf loaded in Android WebView.'
+              exit 0
+            fi
+            sleep 3
+          done
+          adb shell pidof top.yuxingyizhou.reader.debug
+          adb shell dumpsys activity activities | grep 'top.yuxingyizhou.reader'
+          echo 'Reader launched, but web content could not be confirmed.'
+          exit 1
