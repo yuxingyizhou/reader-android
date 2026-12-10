@@ -5,12 +5,12 @@
     <string name="no_browser">没有可打开此链接的应用。</string>
     <string name="choose_file">选择文件</string>
     <string name="export_in_browser">可在浏览器中使用导出功能。</string>
-    <style name="ReaderTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+    <style name="ReaderThemeBase" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">#F6F4EC</item>
         <item name="android:colorAccent">#556A4D</item>
         <item name="android:statusBarColor">#F6F4EC</item>
-        <item name="android:navigationBarColor">#F6F4EC</item>
+        <item name="android:navigationBarColor">#465C40</item>
         <item name="android:windowLightStatusBar">true</item>
-        <item name="android:windowLightNavigationBar">true</item>
     </style>
+    <style name="ReaderTheme" parent="ReaderThemeBase" />
 </resources>
