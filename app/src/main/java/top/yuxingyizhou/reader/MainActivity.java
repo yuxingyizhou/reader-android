@@ -1,6 +1,5 @@
 package top.yuxingyizhou.reader;
 
-import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Intent;
@@ -31,15 +30,18 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
-import android.window.OnBackInvokedDispatcher;
+import androidx.activity.ComponentActivity;
+import androidx.activity.OnBackPressedCallback;
+import androidx.activity.result.ActivityResult;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 
 import java.util.ArrayList;
 import java.util.List;
 
-public final class MainActivity extends Activity {
+public final class MainActivity extends ComponentActivity {
     private static final String HOST = "read.yuxingyizhou.top";
     private static final String HOME = "https://" + HOST + "/bookshelf";
-    private static final int FILE_REQUEST = 41;
     private static final int PAPER = Color.rgb(246, 244, 236);
 
     private FrameLayout root;
@@ -50,6 +52,8 @@ public final class MainActivity extends Activity {
     private WebChromeClient.CustomViewCallback fullscreenCallback;
     private ValueCallback<Uri[]> pendingFile;
     private String failedUrl;
+    private final ActivityResultLauncher<Intent> filePicker = registerForActivityResult(
+            new ActivityResultContracts.StartActivityForResult(), this::handleFileSelection);
 
     @Override
     protected void onCreate(Bundle state) {
@@ -72,10 +76,12 @@ public final class MainActivity extends Activity {
 
         configureWeb();
         setContentView(root);
-        if (Build.VERSION.SDK_INT >= 33) {
-            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
-                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::navigateBack);
-        }
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                navigateBack();
+            }
+        });
         if (state == null || web.restoreState(state) == null) {
             web.loadUrl(HOME);
         }
@@ -206,7 +212,7 @@ public final class MainActivity extends Activity {
                     .putExtra(Intent.EXTRA_ALLOW_MULTIPLE,
                             params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE);
             try {
-                startActivityForResult(Intent.createChooser(pick, getString(R.string.choose_file)), FILE_REQUEST);
+                filePicker.launch(Intent.createChooser(pick, getString(R.string.choose_file)));
             } catch (ActivityNotFoundException e) {
                 finishFileSelection(null);
             }
@@ -233,11 +239,10 @@ public final class MainActivity extends Activity {
         }
     }
 
-    @Override
-    protected void onActivityResult(int request, int result, Intent data) {
-        super.onActivityResult(request, result, data);
-        if (request != FILE_REQUEST || pendingFile == null) return;
-        if (result != RESULT_OK || data == null) {
+    private void handleFileSelection(ActivityResult result) {
+        if (pendingFile == null) return;
+        Intent data = result.getData();
+        if (result.getResultCode() != RESULT_OK || data == null) {
             finishFileSelection(null);
             return;
         }
@@ -341,12 +346,6 @@ public final class MainActivity extends Activity {
         if (fullscreen != null) closeFullscreen();
         else if (web.canGoBack()) web.goBack();
         else moveTaskToBack(true);
-    }
-
-    @Override
-    @SuppressWarnings("deprecation")
-    public void onBackPressed() {
-        navigateBack();
     }
 
     @Override
