@@ -158,6 +158,9 @@ internal class ReaderApi(initial: List<Cookie> = emptyList(), transport: OkHttpC
         }, data.optInt("pages", 1))
     }
 
+    fun readingDays(): Map<String, Int> = rpc("reading_summary", JSONObject())
+        .getJSONArray("days").objects().associate { it.getString("day") to it.getInt("seconds").coerceAtLeast(0) }
+
     fun versions(bookId: String, page: Int): RemotePage<RemoteFile> {
         val data = json("/api/reader/uploads", query = mapOf("bookId" to bookId, "page" to page.toString())) as JSONObject
         return RemotePage(data.getJSONArray("items").objects().filter {

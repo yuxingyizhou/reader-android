@@ -2,6 +2,8 @@ package top.yuxingyizhou.reader
 
 import android.net.Uri
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.drawable.BitmapDrawable
 import android.os.Bundle
 import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
@@ -12,7 +14,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,10 +28,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -42,10 +39,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.List
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -99,8 +95,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import java.io.File
-import kotlin.math.roundToInt
+import java.time.Instant
 
 private val ink = Color(0xFF262923)
 private val secondaryInk = Color(0xFF59635A)
@@ -202,13 +199,13 @@ private fun SignIn(busy: Boolean, submit: (String, String) -> Unit) {
     }
 }
 
-private data class DisplayBook(val remote: ShelfBook?, val local: List<OfflineBook>) {
-    val key get() = remote?.entryId ?: local.first().id
+internal data class DisplayBook(val remote: ShelfBook?, val local: List<OfflineBook>) {
+    val key get() = remote?.entryId ?: local.first().entryId ?: local.first().id
     val title get() = remote?.title ?: local.first().title
     val author get() = remote?.author ?: local.first().author
 }
 
-private enum class LibraryTab { BOOKS, RSS, ACCOUNT }
+private enum class LibraryTab(val label: String) { HOME("首页"), BOOKS("书架"), RSS("订阅"), SEARCH("搜索"), SETTINGS("设置") }
 
 @Composable
 private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, busy: Boolean) {
@@ -216,152 +213,112 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
     val remote by remember(owner) { model.store.shelf.shelf(owner) }.collectAsStateWithLifecycle(emptyList())
     val offline by remember(owner) { model.store.shelf.files(owner) }.collectAsStateWithLifecycle(emptyList())
     val online by remember(owner) { model.store.shelf.onlineHistory(owner) }.collectAsStateWithLifecycle(emptyList())
-    val merged = remember(remote, offline) {
-        val byEntry = offline.groupBy(OfflineBook::entryId)
+    val books = remember(remote, offline, online) {
+        val files = offline.groupBy(OfflineBook::entryId)
+        val history = online.groupBy(OnlineHistory::entryId)
         val entryIds = remote.mapTo(mutableSetOf(), ShelfBook::entryId)
-        remote.map { DisplayBook(it, byEntry[it.entryId].orEmpty()) } +
-            offline.filter { it.entryId !in entryIds }.map { DisplayBook(null, listOf(it)) }
+        val combined = remote.map { DisplayBook(it, files[it.entryId].orEmpty()) } +
+            offline.filter { it.entryId !in entryIds }.groupBy { it.entryId ?: it.id }.values.map { DisplayBook(null, it) }
+        combined.map { display ->
+            val local = display.local.firstOrNull()
+            val addedAt = display.remote?.addedAt?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() }
+                ?: (local?.let { model.store.path(it.fileRecord()).lastModified() } ?: 0L)
+            val latestOnline = history[display.key]?.firstOrNull()
+                ?.takeIf { it.updatedAt > (local?.updatedAt ?: 0L) }
+            if (latestOnline != null && display.remote != null) {
+                val downloaded = display.local.firstOrNull { it.hash == latestOnline.hash }
+                val selection = downloaded?.let { ReadingSelection(it.fileRecord()) }
+                    ?: ReadingSelection(display.remote, latestOnline.file())
+                HomeBook(display, selection, latestOnline.progression, latestOnline.updatedAt, addedAt)
+            } else {
+                HomeBook(display, local?.let { ReadingSelection(it.fileRecord()) }, local?.progression, local?.updatedAt, addedAt)
+            }
+        }
     }
-    var tab by rememberSaveable { mutableStateOf(LibraryTab.BOOKS) }
+    val featured = remember(books) { books.sortedByDescending { it.lastReadAt ?: 0L }.take(6) }
+    var tab by rememberSaveable { mutableStateOf(LibraryTab.HOME) }
+    var section by rememberSaveable { mutableStateOf(ShelfSection.BOOKS) }
     var query by rememberSaveable { mutableStateOf("") }
-    var onlyOffline by rememberSaveable { mutableStateOf(false) }
+    var downloads by rememberSaveable { mutableStateOf(false) }
+    var order by rememberSaveable { mutableStateOf(BookOrder.ADDED) }
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
     var reading by remember { mutableStateOf<ReadingSelection?>(null) }
-    val gridState = rememberLazyGridState()
+    val grid = rememberLazyGridState()
+    val savedList = rememberLazyListState()
     val rssList = rememberLazyListState()
     val job = rememberCoroutineScope()
     val rss = remember(user.api) { RssController(user.api, job) { model.rejectSession(user.api, it) } }
+    val favorites = remember(user.api) { RssController(user.api, job) { model.rejectSession(user.api, it) } }
     val rssState by rss.state.collectAsStateWithLifecycle()
+    val saved by favorites.state.collectAsStateWithLifecycle()
+
     LaunchedEffect(rssState.message) {
         rssState.message?.let { model.notice.value = it; rss.clearMessage() }
+    }
+    LaunchedEffect(tab, section) {
+        if (tab == LibraryTab.BOOKS && section == ShelfSection.FAVORITES) favorites.reloadFavorites()
+        if (tab == LibraryTab.RSS && rss.state.value.filter == RssFilter.STARRED) rss.reloadFavorites()
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) model.import(uri, fileName(host, uri, "book.epub"))
     }
-    val activeBook = reading
-    if (activeBook != null) {
-        EpubReader(host, model, user, activeBook) { reading = null }
-        return
-    }
+    val importBook = { picker.launch(arrayOf("application/epub+zip", "application/zip", "application/octet-stream")) }
+    val openBook: (DisplayBook) -> Unit = { selected = it.key }
+    val showBooks = { section = ShelfSection.BOOKS; downloads = false; tab = LibraryTab.BOOKS }
 
-    val detail = merged.firstOrNull { it.key == selected }
-    if (detail != null) {
+    reading?.let { active ->
+        EpubReader(host, model, user, active) { reading = null }
+        return
+    }
+    books.firstOrNull { it.display.key == selected }?.let { detail ->
         BackHandler { selected = null }
-        BookDetail(detail, user.api, model, busy, { selected = null }) { reading = it }
+        BookDetail(detail.display, user.api, model, busy, { selected = null }) { reading = it }
         return
     }
-    val article = rssState.selected
-    if (tab == LibraryTab.RSS && article != null) {
-        key(article.key) { RssReading(article, rssState, rss) { model.notice.value = it } }
+    val activeArticles = if (tab == LibraryTab.RSS) rssState to rss else saved to favorites
+    val article = activeArticles.first.selected
+    if (article != null && (tab == LibraryTab.RSS || (tab == LibraryTab.BOOKS && section == ShelfSection.FAVORITES))) {
+        key(article.key) { RssReading(article, activeArticles.first, activeArticles.second) { model.notice.value = it } }
         return
     }
+    BackHandler(tab != LibraryTab.HOME) { tab = LibraryTab.HOME }
 
     Column(Modifier.fillMaxSize()) {
-        if (tab == LibraryTab.ACCOUNT) {
-            Column(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 24.dp, vertical = 20.dp)) {
-                Text("我的", fontSize = 38.sp, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.height(28.dp))
-                Text(user.account.email, fontSize = 18.sp)
-                Text("已下载 ${offline.size} 份 EPUB", color = secondaryInk, modifier = Modifier.padding(top = 8.dp))
-                HorizontalDivider(Modifier.padding(vertical = 18.dp))
-                TextButton(onClick = model::signOut, enabled = !busy) { Text("退出登录") }
-            }
-        } else if (tab == LibraryTab.RSS) {
-            Box(Modifier.weight(1f).fillMaxWidth()) { RssList(rss, rssState, rssList) }
-        } else {
-            val matches = remember(merged, query, onlyOffline) {
-                val search = query.trim()
-                merged.filter { (!onlyOffline || it.local.isNotEmpty()) &&
-                    (it.title.contains(search, ignoreCase = true) || it.author.contains(search, ignoreCase = true)) }
-            }
-            val localRecent = offline.firstOrNull { it.updatedAt != null }
-            val onlineRecent = online.firstOrNull { recent ->
-                !onlyOffline && recent.updatedAt > (localRecent?.updatedAt ?: 0) &&
-                    remote.any { it.entryId == recent.entryId }
-            }
-            val recent = onlineRecent?.let { recent ->
-                val book = remote.first { it.entryId == recent.entryId }
-                val downloaded = offline.firstOrNull { it.entryId == book.entryId && it.hash == recent.hash }
-                downloaded?.let { ReadingSelection(it.fileRecord()) } ?: ReadingSelection(book, recent.file())
-            } ?: localRecent?.let { ReadingSelection(it.fileRecord()) }
-            val recentProgress = if (onlineRecent != null) onlineRecent.progression else localRecent?.progression
-            LazyVerticalGrid(GridCells.Adaptive(101.dp), state = gridState,
-                modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 22.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-                horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    Column(Modifier.padding(top = 15.dp)) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text("我的书架", fontSize = 38.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                            IconButton(onClick = model::refresh, enabled = !busy) {
-                                Icon(Icons.Default.Refresh, contentDescription = "刷新书架")
-                            }
-                            IconButton(onClick = { picker.launch(arrayOf("application/epub+zip", "application/zip", "application/octet-stream")) },
-                                enabled = !busy, modifier = Modifier.background(panel, CircleShape)) {
-                                Icon(Icons.Default.Add, contentDescription = "导入 EPUB")
-                            }
-                        }
-                        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 6.dp))
-                        OutlinedTextField(query, { query = it }, Modifier.padding(top = 14.dp).fillMaxWidth(),
-                            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                            placeholder = { Text("搜索书名或作者") },
-                            singleLine = true, shape = RoundedCornerShape(17.dp))
-                    }
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            when (tab) {
+                LibraryTab.HOME -> ReaderHome(featured, user.api, model.store, books.size,
+                    books.count { it.display.local.isNotEmpty() }, busy,
+                    loadActivity = user.api::readingDays, settings = { tab = LibraryTab.SETTINGS }, showShelf = showBooks) { book, primary ->
+                    if (primary && book.reading != null) reading = book.reading else openBook(book.display)
                 }
-                if (query.isBlank() && recent != null) item(span = { GridItemSpan(maxLineSpan) }) {
-                    Text("继续阅读", fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
-                    Row(Modifier.padding(top = 10.dp).clip(RoundedCornerShape(20.dp)).background(tint)
-                        .clickable { reading = recent }.fillMaxWidth().padding(15.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        Cover(recent.book.title, model.store.cover(recent.book), null, Modifier.width(60.dp))
-                        Column(Modifier.padding(start = 16.dp).weight(1f)) {
-                            Text(recent.book.title, fontSize = 19.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            if (recent.remote != null) Text("在线阅读", fontSize = 12.sp, color = secondaryInk)
-                            recentProgress?.let {
-                                Text("已阅读 ${(it * 100).roundToInt()}%", color = secondaryInk, modifier = Modifier.padding(vertical = 7.dp))
-                                LinearProgressIndicator(progress = { it.toFloat() }, Modifier.fillMaxWidth())
-                            }
-                        }
-                    }
-                }
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(if (onlyOffline) "已下载" else "全部书籍", Modifier.weight(1f),
-                            fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
-                        TextButton(onClick = { onlyOffline = !onlyOffline }) {
-                            Text(if (onlyOffline) "查看全部" else "只看已下载")
-                        }
-                    }
-                }
-                if (matches.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
-                    Text(when {
-                        query.isNotBlank() -> "没有找到匹配的书"
-                        onlyOffline -> "还没有下载的 EPUB"
-                        busy -> "正在载入书架…"
-                        else -> "书架还是空的"
-                    }, color = secondaryInk, modifier = Modifier.padding(bottom = 20.dp))
-                }
-                items(matches, key = DisplayBook::key) { book ->
-                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { selected = book.key }) {
-                        ShelfCover(book, user.api, model.store, Modifier.fillMaxWidth())
-                        Text(book.title, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(top = 7.dp), lineHeight = 19.sp)
-                        Text(book.author, color = secondaryInk, maxLines = 1, fontSize = 12.sp, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-                item(span = { GridItemSpan(maxLineSpan) }) { Spacer(Modifier.height(4.dp)) }
+                LibraryTab.BOOKS -> Bookshelf(section, { section = it }, books, downloads,
+                    { downloads = it; job.launch { grid.scrollToItem(0) } },
+                    order, { order = it; job.launch { grid.scrollToItem(0) } }, grid, savedList, saved, favorites,
+                    busy, model.store, user.api, { tab = LibraryTab.SEARCH }, model::refresh, importBook, openBook)
+                LibraryTab.RSS -> RssList(rss, rssState, rssList)
+                LibraryTab.SEARCH -> LibrarySearch(query, { query = it }, books, model.store, user.api, openBook)
+                LibraryTab.SETTINGS -> ReaderSettings(user.account, busy,
+                    downloads = { section = ShelfSection.BOOKS; downloads = true; tab = LibraryTab.BOOKS },
+                    importBook = importBook, rss = { tab = LibraryTab.RSS }, signOut = model::signOut)
             }
         }
 
         NavigationBar(containerColor = panel, windowInsets = androidx.compose.foundation.layout.WindowInsets(0.dp)) {
             val colors = NavigationBarItemDefaults.colors(indicatorColor = tint, selectedIconColor = moss,
                 selectedTextColor = moss, unselectedIconColor = secondaryInk, unselectedTextColor = secondaryInk)
-            NavigationBarItem(selected = tab == LibraryTab.BOOKS, onClick = { tab = LibraryTab.BOOKS }, label = { Text("书架") },
-                icon = { Icon(Icons.AutoMirrored.Filled.List, null) }, colors = colors)
-            NavigationBarItem(selected = tab == LibraryTab.RSS, onClick = { tab = LibraryTab.RSS }, label = { Text("订阅") },
-                icon = { SubscriptionIcon() }, colors = colors)
-            NavigationBarItem(selected = tab == LibraryTab.ACCOUNT, onClick = { tab = LibraryTab.ACCOUNT }, label = { Text("我的") },
-                icon = { Icon(Icons.Default.Person, null) }, colors = colors)
+            LibraryTab.entries.forEach { destination ->
+                NavigationBarItem(selected = tab == destination, onClick = { tab = destination },
+                    label = { Text(destination.label, maxLines = 1, fontSize = 12.sp) },
+                    icon = {
+                        when (destination) {
+                            LibraryTab.HOME -> Icon(Icons.Default.Home, null)
+                            LibraryTab.BOOKS -> Icon(Icons.AutoMirrored.Filled.List, null)
+                            LibraryTab.RSS -> SubscriptionIcon()
+                            LibraryTab.SEARCH -> Icon(Icons.Default.Search, null)
+                            LibraryTab.SETTINGS -> Icon(Icons.Default.Settings, null)
+                        }
+                    }, colors = colors)
+            }
         }
     }
 }
@@ -447,7 +404,8 @@ private fun BookDetail(book: DisplayBook, api: ReaderApi, model: ReaderViewModel
 }
 
 @Composable
-private fun ShelfCover(book: DisplayBook, api: ReaderApi, store: ReaderStore, modifier: Modifier) {
+internal fun ShelfCover(book: DisplayBook, api: ReaderApi, store: ReaderStore, modifier: Modifier,
+                        onColor: ((Color) -> Unit)? = null) {
     val local = book.local.firstNotNullOfOrNull { store.cover(it.fileRecord()) }
     val remote = book.remote
     val privateImage by produceState<File?>(null, local, remote?.privateCoverUrl, remote?.owner) {
@@ -463,27 +421,56 @@ private fun ShelfCover(book: DisplayBook, api: ReaderApi, store: ReaderStore, mo
         }
     }
     val publicUrl = remote?.coverUrl?.takeIf { Uri.parse(it).scheme == "https" }
-    Cover(book.title, local ?: privateImage, publicUrl, modifier)
+    Cover(book.title, local ?: privateImage, publicUrl, modifier, onColor)
 }
 
+internal fun fallbackCoverColor(title: String) =
+    Color(coverColors[Math.floorMod(title.hashCode(), coverColors.size)])
+
 @Composable
-private fun Cover(title: String, file: File?, url: String?, modifier: Modifier) {
+private fun Cover(title: String, file: File?, url: String?, modifier: Modifier, onColor: ((Color) -> Unit)? = null) {
     val context = LocalContext.current
-    val hue = coverColors[Math.floorMod(title.hashCode(), coverColors.size)]
     val image = file ?: url
     var loaded by remember(image) { mutableStateOf(false) }
     Box(modifier.aspectRatio(0.71f).clip(RoundedCornerShape(topStart = 3.dp, bottomStart = 3.dp,
-        topEnd = 8.dp, bottomEnd = 8.dp)).background(Color(hue))) {
+        topEnd = 8.dp, bottomEnd = 8.dp)).background(fallbackCoverColor(title))) {
         if (!loaded) Box(Modifier.fillMaxSize().padding(7.dp), contentAlignment = Alignment.Center) {
             Text(title, color = Color.White, textAlign = TextAlign.Center, fontFamily = FontFamily.Serif,
                 fontSize = 14.sp, maxLines = 3, overflow = TextOverflow.Ellipsis, lineHeight = 17.sp)
         }
         if (image != null) {
-            val request = remember(image) { ImageRequest.Builder(context).data(image).crossfade(true).build() }
+            val request = remember(image, onColor != null) {
+                ImageRequest.Builder(context).data(image).allowHardware(onColor == null).crossfade(true).build()
+            }
             AsyncImage(model = request, contentDescription = null, modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Fit, onSuccess = { loaded = true })
+                contentScale = ContentScale.Fit, onSuccess = { result ->
+                    loaded = true
+                    if (onColor != null) (result.result.drawable as? BitmapDrawable)?.bitmap?.let { bitmap ->
+                        coverSwatch(bitmap)?.let(onColor)
+                    }
+                })
         }
     }
+}
+
+private fun coverSwatch(bitmap: Bitmap): Color? {
+    if (bitmap.config == Bitmap.Config.HARDWARE || bitmap.width == 0 || bitmap.height == 0) return null
+    var red = 0f
+    var green = 0f
+    var blue = 0f
+    var total = 0f
+    for (y in 1..11) for (x in 1..8) {
+        val color = Color(bitmap.getPixel(bitmap.width * x / 9, bitmap.height * y / 12))
+        val max = maxOf(color.red, color.green, color.blue)
+        val min = minOf(color.red, color.green, color.blue)
+        if (max < .12f || min > .93f || color.alpha < .9f) continue
+        val weight = .25f + max - min
+        red += color.red * weight
+        green += color.green * weight
+        blue += color.blue * weight
+        total += weight
+    }
+    return if (total > 0) Color(red / total, green / total, blue / total) else null
 }
 
 internal fun fileName(context: Context, uri: Uri, fallback: String): String =

@@ -1,0 +1,322 @@
+package top.yuxingyizhou.reader
+
+import android.content.Context
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+internal enum class BookOrder(val label: String) { ADDED("最近添加"), TITLE("书名"), RECENT("最近阅读") }
+internal enum class ShelfSection { BOOKS, FAVORITES }
+
+@Composable
+internal fun Bookshelf(section: ShelfSection, changeSection: (ShelfSection) -> Unit,
+                       books: List<HomeBook>, downloads: Boolean, changeDownloads: (Boolean) -> Unit,
+                       order: BookOrder, changeOrder: (BookOrder) -> Unit, grid: LazyGridState,
+                       savedList: LazyListState, saved: RssState, favorites: RssController,
+                       busy: Boolean, store: ReaderStore, api: ReaderApi,
+                       search: () -> Unit, refresh: () -> Unit, importBook: () -> Unit, open: (DisplayBook) -> Unit) {
+    val palette = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+        Row(Modifier.fillMaxWidth().padding(top = 15.dp, bottom = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+            PageTitle("我的书架", Modifier.weight(1f))
+            IconButton(search) { Icon(Icons.Default.Search, "搜索图书") }
+            if (section == ShelfSection.BOOKS) {
+                IconButton(importBook, enabled = !busy) { Icon(Icons.Default.Add, "导入 EPUB") }
+            }
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(section == ShelfSection.BOOKS, { changeSection(ShelfSection.BOOKS) }, { Text("图书") })
+            FilterChip(section == ShelfSection.FAVORITES, { changeSection(ShelfSection.FAVORITES) }, { Text("RSS 收藏") })
+        }
+
+        if (section == ShelfSection.FAVORITES) {
+            LazyColumn(state = savedList, modifier = Modifier.weight(1f).fillMaxWidth()) {
+                if (saved.loading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+                saved.listError?.let { error ->
+                    item { TextButton(onClick = favorites::reloadFavorites) { Text("$error · 重试") } }
+                }
+                val entries = saved.entries()
+                if (entries.isEmpty() && !saved.loading && saved.listError == null) item {
+                    Text("还没有收藏的 RSS 文章", Modifier.padding(vertical = 24.dp), color = palette.onSurfaceVariant)
+                }
+                items(entries, key = RssEntry::key) { entry ->
+                    Column(Modifier.fillMaxWidth().clickable { favorites.open(entry) }.padding(vertical = 14.dp)) {
+                        Text(entry.article.title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                            maxLines = 3, overflow = TextOverflow.Ellipsis)
+                        Text(entry.sourceTitle, Modifier.padding(top = 5.dp), fontSize = 13.sp, color = palette.onSurfaceVariant)
+                    }
+                    HorizontalDivider()
+                }
+                if (saved.savedMore) item {
+                    TextButton(onClick = favorites::more, enabled = !saved.loading) { Text("加载更多") }
+                }
+            }
+        } else {
+            val visible = remember(books, downloads, order) {
+                val candidates = if (downloads) books.filter { it.display.local.isNotEmpty() } else books
+                when (order) {
+                    BookOrder.ADDED -> candidates.sortedByDescending(HomeBook::addedAt)
+                    BookOrder.TITLE -> candidates.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.display.title })
+                    BookOrder.RECENT -> candidates.sortedByDescending { it.lastReadAt ?: 0L }
+                }
+            }
+            var sortMenu by remember { mutableStateOf(false) }
+            Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { changeDownloads(!downloads) }, modifier = Modifier.weight(1f)) {
+                    Text(if (downloads) "离线下载 · ${visible.size} 本" else "离线下载")
+                }
+                Box {
+                    TextButton(onClick = { sortMenu = true }) { Text(order.label + " ▾") }
+                    DropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false }) {
+                        BookOrder.entries.forEach { choice ->
+                            DropdownMenuItem(text = { Text(choice.label) }, onClick = {
+                                changeOrder(choice)
+                                sortMenu = false
+                            })
+                        }
+                    }
+                }
+                IconButton(refresh, enabled = !busy) { Icon(Icons.Default.Refresh, "刷新书架") }
+            }
+            if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+            LazyVerticalGrid(columns = GridCells.Adaptive(101.dp), state = grid,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(15.dp), horizontalArrangement = Arrangement.spacedBy(13.dp)) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Text(if (downloads) "本机图书" else "全部图书 · ${visible.size} 本", Modifier.padding(vertical = 6.dp),
+                        fontSize = 13.sp, color = palette.onSurfaceVariant)
+                }
+                if (visible.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
+                    Text(if (downloads) "还没有下载的 EPUB" else if (busy) "正在载入书架…" else "书架还是空的",
+                        color = palette.onSurfaceVariant)
+                }
+                items(visible, key = { it.display.key }) { item ->
+                    val book = item.display
+                    Column(Modifier.fillMaxWidth().clickable { open(book) }) {
+                        Box {
+                            ShelfCover(book, api, store, Modifier.fillMaxWidth())
+                            if (book.local.isNotEmpty()) {
+                                Surface(Modifier.align(Alignment.TopEnd).padding(6.dp), shape = CircleShape,
+                                    color = palette.primary) {
+                                    Text("EPUB", Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                                        color = palette.onPrimary, fontSize = 9.sp)
+                                }
+                            }
+                            item.progress?.let { progress ->
+                                LinearProgressIndicator(progress = { progress.toFloat().coerceIn(0f, 1f) },
+                                    modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth())
+                            }
+                        }
+                        Text(book.title, Modifier.padding(top = 7.dp), fontWeight = FontWeight.SemiBold,
+                            maxLines = 2, lineHeight = 19.sp, overflow = TextOverflow.Ellipsis)
+                        if (book.author.isNotBlank()) Text(book.author, color = palette.onSurfaceVariant,
+                            maxLines = 1, fontSize = 12.sp, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                item(span = { GridItemSpan(maxLineSpan) }) { Box(Modifier.padding(bottom = 12.dp)) }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun LibrarySearch(query: String, change: (String) -> Unit, books: List<HomeBook>, store: ReaderStore,
+                           api: ReaderApi, open: (DisplayBook) -> Unit) {
+    val palette = MaterialTheme.colorScheme
+    val results = remember(books, query) {
+        val term = query.trim()
+        if (term.isBlank()) emptyList() else books.filter {
+            it.display.title.contains(term, true) || it.display.author.contains(term, true)
+        }
+    }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+        PageTitle("搜索", Modifier.padding(top = 20.dp, bottom = 15.dp))
+        OutlinedTextField(query, change, Modifier.fillMaxWidth(), singleLine = true,
+            leadingIcon = { Icon(Icons.Default.Search, null) },
+            label = { Text("书名或作者") }, shape = RoundedCornerShape(14.dp))
+        LazyColumn(Modifier.padding(top = 12.dp).weight(1f)) {
+            if (query.isNotBlank() && results.isEmpty()) item {
+                Text("没有找到匹配的图书", Modifier.padding(vertical = 14.dp), color = palette.onSurfaceVariant)
+            }
+            items(results, key = { it.display.key }) { result ->
+                val book = result.display
+                Row(Modifier.fillMaxWidth().clickable { open(book) }.padding(vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    ShelfCover(book, api, store, Modifier.width(40.dp))
+                    Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                        Text(book.title, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        if (book.author.isNotBlank()) Text(book.author, color = palette.onSurfaceVariant, fontSize = 13.sp)
+                    }
+                }
+                HorizontalDivider()
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ReaderSettings(account: Account, busy: Boolean, downloads: () -> Unit, importBook: () -> Unit,
+                            rss: () -> Unit, signOut: () -> Unit) {
+    val palette = MaterialTheme.colorScheme
+    var defaults by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
+        PageTitle("设置", Modifier.padding(top = 20.dp, bottom = 15.dp))
+        SectionCard {
+            Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(46.dp).background(palette.secondaryContainer, CircleShape), contentAlignment = Alignment.Center) {
+                    Text(account.email.firstOrNull()?.uppercase() ?: "读", fontSize = 20.sp, fontWeight = FontWeight.Bold,
+                        color = palette.onSecondaryContainer)
+                }
+                Column(Modifier.weight(1f).padding(start = 13.dp)) {
+                    Text("Reader 账户", fontWeight = FontWeight.SemiBold)
+                    Text(account.email, color = palette.onSurfaceVariant, fontSize = 13.sp,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            HorizontalDivider(Modifier.padding(horizontal = 15.dp))
+            TextButton(onClick = signOut, enabled = !busy, modifier = Modifier.padding(start = 8.dp)) {
+                Text("退出登录")
+            }
+        }
+        SettingsHeading("阅读偏好")
+        SectionCard {
+            SettingRow("图书排版", "字号、行距、纸色与翻页") { defaults = false }
+            HorizontalDivider(Modifier.padding(horizontal = 15.dp))
+            SettingRow("文章排版", "字号、行距与纸色") { defaults = true }
+        }
+        SettingsHeading("书库与订阅")
+        SectionCard {
+            SettingRow("离线下载", "查看本机图书", action = downloads)
+            HorizontalDivider(Modifier.padding(horizontal = 15.dp))
+            SettingRow("导入 EPUB", "从手机选择文件", enabled = !busy, action = importBook)
+            HorizontalDivider(Modifier.padding(horizontal = 15.dp))
+            SettingRow("RSS 订阅", "订阅源和 OPML 导入", action = rss)
+        }
+        Box(Modifier.padding(bottom = 20.dp))
+    }
+    defaults?.let { article -> DefaultTypography(article) { defaults = null } }
+}
+
+@Composable
+private fun DefaultTypography(article: Boolean, close: () -> Unit) {
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences(if (article) "rss-style" else "reading-style", Context.MODE_PRIVATE) }
+    val sizeRange = if (article) 15f..27f else .8f..2f
+    var size by remember { mutableFloatStateOf(prefs.getFloat("size", if (article) 19f else 1.15f).coerceIn(sizeRange)) }
+    val lines = if (article) 1.3f..2.1f else 1.2f..2.2f
+    var spacing by remember { mutableFloatStateOf(prefs.getFloat("spacing", if (article) 1.6f else 1.65f).coerceIn(lines)) }
+    val paperKey = if (article) "tone" else "paper"
+    var paper by remember { mutableStateOf(prefs.getString(paperKey, "WARM") ?: "WARM") }
+    var curl by remember { mutableStateOf(prefs.getBoolean("curl", true)) }
+
+    AlertDialog(onDismissRequest = close, title = { Text(if (article) "文章排版" else "图书排版") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text("字号")
+                Slider(size, { size = it }, valueRange = sizeRange)
+                Text("行距")
+                Slider(spacing, { spacing = it }, valueRange = lines)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("WARM" to "暖白", "WHITE" to "白纸", "NIGHT" to "夜间").forEach { (value, label) ->
+                        FilterChip(paper == value, { paper = value }, { Text(label) })
+                    }
+                }
+                if (!article) Row(verticalAlignment = Alignment.CenterVertically) {
+                    androidx.compose.material3.Checkbox(curl, { curl = it })
+                    Text("仿真翻页")
+                }
+            }
+        }, confirmButton = {
+            TextButton(onClick = {
+                val editor = prefs.edit().putFloat("size", size).putFloat("spacing", spacing).putString(paperKey, paper)
+                if (!article) editor.putBoolean("curl", curl)
+                editor.apply()
+                close()
+            }) { Text("保存") }
+        }, dismissButton = { TextButton(close) { Text("取消") } })
+}
+
+@Composable
+private fun SettingsHeading(text: String) {
+    Text(text, Modifier.padding(top = 19.dp, bottom = 7.dp), fontSize = 13.sp,
+        color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+}
+
+@Composable
+private fun SectionCard(content: @Composable ColumnScope.() -> Unit) {
+    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(17.dp), color = MaterialTheme.colorScheme.surfaceVariant,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
+        Column(content = content)
+    }
+}
+
+@Composable
+private fun SettingRow(title: String, subtitle: String, enabled: Boolean = true, action: () -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable(enabled = enabled, onClick = action).padding(horizontal = 15.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title, fontSize = 16.sp, fontWeight = FontWeight.Medium)
+            Text(subtitle, Modifier.padding(top = 3.dp), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
+        }
+        Text("›", Modifier.padding(start = 12.dp), color = MaterialTheme.colorScheme.primary, fontSize = 21.sp)
+    }
+}
+
+@Composable
+private fun PageTitle(text: String, modifier: Modifier = Modifier) {
+    Text(text, modifier, fontSize = 30.sp, fontFamily = FontFamily.Serif, fontWeight = FontWeight.SemiBold)
+}

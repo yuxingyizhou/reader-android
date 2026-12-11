@@ -52,6 +52,7 @@ class OfflineReadingTest {
         val cookie = Cookie.Builder().name("__Secure-better-auth.session_token").value("offline-fixture")
             .hostOnlyDomain("read.yuxingyizhou.top").secure().httpOnly().path("/").build()
         val source = File(context.cacheDir, "reader-offline-fixture.epub")
+        val second = File(context.cacheDir, "reader-offline-second.epub")
         fixture(source)
         try {
             store.vault.save(alice, listOf(cookie))
@@ -72,18 +73,44 @@ class OfflineReadingTest {
                 await { location(store, alice) == "two.xhtml" }
                 tap("排版")
                 tap("暖白")
+                assertTrue(device.hasObject(By.text("仿真翻页")))
                 tap("完成")
-                tap("下一页")
+                tap("收起")
+                assertTrue(device.wait(Until.gone(By.text("目录")), 10_000))
+                image("reader-immersive.png")
+                device.click(device.displayWidth / 2, device.displayHeight / 2)
+                assertTrue(device.wait(Until.hasObject(By.text("目录")), 10_000))
+                assertFalse(device.hasObject(By.text("仅本机")))
+                val middle = device.displayHeight / 2
+                device.swipe(device.displayWidth * 4 / 5, middle, device.displayWidth / 5, middle, 10)
                 await { location(store, alice) == "three.xhtml" }
             }
+            fixture(second, "Reader 书架样书")
+            store.import(alice, Uri.fromFile(second), "second-fixture.epub")
             ActivityScenario.launch(MainActivity::class.java).use {
+                assertTrue(device.wait(Until.hasObject(By.text("继续阅读")), 15_000))
+                image("reader-home.png")
                 tap("继续阅读")
-                tap("Reader 离线验收")
-                assertTrue(device.wait(Until.hasObject(By.text("仅本机")), 15_000))
+                assertTrue(device.wait(Until.hasObject(By.text("目录")), 15_000))
                 tap("上一页")
                 await { location(store, alice) == "two.xhtml" }
                 device.pressBack()
-                tap("我的")
+                tap("书架")
+                tap("离线下载")
+                assertTrue(device.wait(Until.hasObject(By.text("本机图书")), 15_000))
+                assertTrue(device.hasObject(By.text("Reader 书架样书")))
+                assertTrue(device.hasObject(By.text("RSS 收藏")))
+                image("reader-shelf.png")
+                tap("搜索")
+                val search = device.wait(Until.findObject(By.clazz("android.widget.EditText")), 15_000)
+                assertNotNull(search)
+                search.setText("离线验收")
+                assertTrue(device.wait(Until.hasObject(By.text("Reader 离线验收")), 10_000))
+                assertFalse(device.hasObject(By.text("Reader 书架样书")))
+                device.pressBack()
+                tap("设置")
+                assertTrue(device.wait(Until.hasObject(By.text("图书排版")), 15_000))
+                image("reader-settings.png")
                 tap("退出登录")
                 assertTrue(device.wait(Until.hasObject(By.text("登录 Reader 书架")), 15_000))
                 assertFalse(device.hasObject(By.text("Reader 离线验收")))
@@ -91,12 +118,21 @@ class OfflineReadingTest {
             assertEquals(null, store.vault.read())
             store.vault.save(bob, listOf(cookie))
             ActivityScenario.launch(MainActivity::class.java).use {
-                assertTrue(device.wait(Until.hasObject(By.text("书架还是空的")), 15_000))
+                assertTrue(device.wait(Until.hasObject(By.text("从书架开始阅读")), 15_000))
                 assertFalse(device.hasObject(By.text("Reader 离线验收")))
             }
         } finally {
             store.vault.clear()
             source.delete()
+            second.delete()
+        }
+    }
+
+    private fun image(name: String) {
+        if (InstrumentationRegistry.getArguments().getString("readerVisual") == "1") {
+            instrumentation.waitForIdleSync()
+            android.os.SystemClock.sleep(350)
+            device.takeScreenshot(File(context.cacheDir, name))
         }
     }
 
@@ -216,7 +252,7 @@ class OfflineReadingTest {
     }
 }
 
-private fun fixture(file: File) {
+private fun fixture(file: File, bookTitle: String = "Reader 离线验收") {
     ZipOutputStream(file.outputStream()).use { zip ->
         fun add(path: String, text: String, stored: Boolean = false) {
             val bytes = text.encodeToByteArray()
@@ -241,7 +277,7 @@ private fun fixture(file: File) {
           <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="book">
             <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
               <dc:identifier id="book">urn:reader:test:offline</dc:identifier>
-              <dc:title>Reader 离线验收</dc:title><dc:creator>Reader 测试</dc:creator><dc:language>zh-CN</dc:language>
+              <dc:title>$bookTitle</dc:title><dc:creator>Reader 测试</dc:creator><dc:language>zh-CN</dc:language>
               <meta property="dcterms:modified">2026-12-11T00:00:00Z</meta>
             </metadata>
             <manifest>

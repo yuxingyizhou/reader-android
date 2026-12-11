@@ -82,6 +82,11 @@ internal class RssController(
 
     fun refresh() = loadFirst(true)
 
+    fun reloadFavorites() {
+        update { it.copy(filter = RssFilter.STARRED) }
+        launchList { loadSaved(1) }
+    }
+
     fun retrySources() = launchList {
         loadFeeds(current.activeSources().filter { it.id in current.failed || current.slices[it.id]?.stale == true },
             front = true, refresh = true)

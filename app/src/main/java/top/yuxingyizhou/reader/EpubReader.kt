@@ -4,7 +4,11 @@ package top.yuxingyizhou.reader
 
 import android.content.Context
 import android.view.View
+import android.animation.ValueAnimator
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -19,6 +23,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -29,15 +34,19 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -50,12 +59,16 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.readium.r2.navigator.epub.EpubNavigatorFactory
 import org.readium.r2.navigator.epub.EpubNavigatorFragment
 import org.readium.r2.navigator.epub.EpubPreferences
+import org.readium.r2.navigator.input.InputListener
+import org.readium.r2.navigator.input.TapEvent
 import org.readium.r2.navigator.preferences.ColumnCount
 import org.readium.r2.navigator.preferences.FontFamily
+import org.readium.r2.navigator.preferences.ReadingProgression
 import org.readium.r2.navigator.preferences.Spread
 import org.readium.r2.navigator.preferences.Theme
 import org.readium.r2.shared.publication.Link
@@ -92,6 +105,14 @@ internal fun EpubReader(host: MainActivity, model: ReaderViewModel, user: Signed
         ))
     }
     val scope = rememberCoroutineScope()
+    var chrome by rememberSaveable { mutableStateOf(true) }
+    var curl by remember { mutableStateOf(prefs.getBoolean("curl", true)) }
+    var gestureHost by remember { mutableStateOf<CurlGestureHost?>(null) }
+    var headerSize by remember { mutableStateOf(0) }
+    var footerSize by remember { mutableStateOf(0) }
+    var frame by remember { mutableStateOf<CurlFrame?>(null) }
+    var turning by remember { mutableStateOf(false) }
+    val animation = remember { Animatable(1f) }
     val record = selection.book
     var publication by remember { mutableStateOf<Publication?>(null) }
     var navigator by remember { mutableStateOf<EpubNavigatorFragment?>(null) }
@@ -106,6 +127,64 @@ internal fun EpubReader(host: MainActivity, model: ReaderViewModel, user: Signed
     val progress = locator?.locations?.totalProgression?.coerceIn(0.0, 1.0)
     val foreground = Color(style.paper.foreground)
     BackHandler(onBack = close)
+
+    fun turn(forward: Boolean) {
+        val reader = navigator ?: return
+        val view = gestureHost ?: return
+        if (turning) return
+        val turnsLeft = forward != (reader.settings.value.readingProgression == ReadingProgression.RTL)
+        fun move(animated: Boolean) = if (forward) reader.goForward(animated) else reader.goBackward(animated)
+        if (!curl || !ValueAnimator.areAnimatorsEnabled()) {
+            move(false)
+            return
+        }
+        val pub = publication ?: return
+        val href = reader.currentLocator.value.href
+        val index = pub.readingOrder.indexOfFirst { pub.url(it) == href }
+        val web = findBookWebView(view)
+        if (web != null && index >= 0 && !web.canScrollHorizontally(if (turnsLeft) 1 else -1) &&
+            (if (forward) index == pub.readingOrder.lastIndex else index == 0)) return
+        turning = true
+        scope.launch {
+            try {
+                val previous = withTimeoutOrNull(350) {
+                    captureReadingPage(host.window, view, if (chrome) headerSize else 0, if (chrome) footerSize else 0)
+                }
+                if (previous == null) {
+                    move(false)
+                } else {
+                    animation.snapTo(0f)
+                    frame = CurlFrame(previous, turnsLeft)
+                    if (move(false)) animation.animateTo(1f, tween(430, easing = FastOutSlowInEasing))
+                }
+            } finally {
+                frame = null
+                turning = false
+            }
+        }
+    }
+
+    DisposableEffect(navigator, gestureHost) {
+        val reader = navigator
+        val view = gestureHost
+        val listener = object : InputListener {
+            override fun onTap(event: TapEvent): Boolean {
+                if (view == null || view.width <= 0 || turning) return false
+                val fraction = view.lastTapFraction ?: event.point.x * view.resources.displayMetrics.density / view.width
+                if (fraction in .24f.. .76f) {
+                    chrome = !chrome
+                    return true
+                }
+                if (!curl) return false
+                val forward = (fraction > .76f) !=
+                    (reader?.settings?.value?.readingProgression == ReadingProgression.RTL)
+                turn(forward)
+                return true
+            }
+        }
+        reader?.addInputListener(listener)
+        onDispose { reader?.removeInputListener(listener) }
+    }
 
     LaunchedEffect(selection, retry) {
         error = null
@@ -174,20 +253,32 @@ internal fun EpubReader(host: MainActivity, model: ReaderViewModel, user: Signed
         }
     }
 
-    LaunchedEffect(style, navigator) {
+    LaunchedEffect(style, navigator, curl) {
         navigator?.submitPreferences(style.preferences())
         prefs.edit().putString("paper", style.paper.name).putFloat("size", style.size)
-            .putFloat("spacing", style.spacing).apply()
+            .putFloat("spacing", style.spacing).putBoolean("curl", curl).apply()
     }
 
-    Column(Modifier.fillMaxSize().background(Color(style.paper.background))) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(close) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回书架", tint = foreground) }
-            Text(record.title, Modifier.weight(1f), color = foreground, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text("仅本机", color = foreground, fontSize = 12.sp, modifier = Modifier.padding(start = 10.dp, end = 5.dp))
-        }
-        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-            AndroidView(factory = { FragmentContainerView(it).apply { id = containerId } }, modifier = Modifier.fillMaxSize())
+    val background = Color(style.paper.background)
+    Box(Modifier.fillMaxSize().background(background), contentAlignment = Alignment.Center) {
+            AndroidView(factory = { context ->
+                CurlGestureHost(context).apply {
+                    addView(FragmentContainerView(context).apply { id = containerId },
+                        android.widget.FrameLayout.LayoutParams(-1, -1))
+                    gestureHost = this
+                }
+            }, update = { view ->
+                view.curlEnabled = curl && navigator != null && ValueAnimator.areAnimatorsEnabled()
+                view.swipe = { left ->
+                    turn(left != (navigator?.settings?.value?.readingProgression == ReadingProgression.RTL))
+                }
+            }, modifier = Modifier.fillMaxSize())
+            val density = LocalDensity.current
+            frame?.let {
+                val top = with(density) { if (chrome) headerSize.toDp() else 0.dp }
+                val bottom = with(density) { if (chrome) footerSize.toDp() else 0.dp }
+                PaperTurn(it, animation.value, background, Modifier.fillMaxSize().padding(top = top, bottom = bottom))
+            }
             if (error != null) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(22.dp)) {
                     Text(checkNotNull(error), color = foreground)
@@ -202,26 +293,38 @@ internal fun EpubReader(host: MainActivity, model: ReaderViewModel, user: Signed
                     }
                 }
             }
-        }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically) {
-            TextButton(enabled = navigator != null, onClick = { navigator?.goBackward(true) }) {
-                Text("上一页", color = foreground)
+        if (chrome || navigator == null) {
+            Row(Modifier.align(Alignment.TopCenter).fillMaxWidth().onSizeChanged { headerSize = it.height }
+                .background(background).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(close) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回书架", tint = foreground) }
+                Text(record.title, Modifier.weight(1f), color = foreground, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                TextButton(onClick = { chrome = false }, enabled = navigator != null && !turning) {
+                    Text("收起", color = foreground)
+                }
             }
-            progress?.let { Text("${(it * 100).roundToInt()}%", color = foreground, fontSize = 13.sp) }
-            TextButton(enabled = navigator != null, onClick = { navigator?.goForward(true) }) {
-                Text("下一页", color = foreground)
-            }
-        }
-        HorizontalDivider(color = foreground.copy(alpha = .18f))
-        Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
-            Tool.entries.forEach { choice ->
-                TextButton(enabled = navigator != null, onClick = { tool = choice }) {
-                    Text(when (choice) {
-                        Tool.CONTENTS -> "目录"
-                        Tool.PROGRESS -> "进度"
-                        Tool.STYLE -> "排版"
-                    }, color = foreground)
+            Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().onSizeChanged { footerSize = it.height }
+                .background(background)) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(enabled = navigator != null && !turning, onClick = { turn(false) }) {
+                        Text("上一页", color = foreground)
+                    }
+                    progress?.let { Text("${(it * 100).roundToInt()}%", color = foreground, fontSize = 13.sp) }
+                    TextButton(enabled = navigator != null && !turning, onClick = { turn(true) }) {
+                        Text("下一页", color = foreground)
+                    }
+                }
+                HorizontalDivider(color = foreground.copy(alpha = .18f))
+                Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+                    Tool.entries.forEach { choice ->
+                        TextButton(enabled = navigator != null && !turning, onClick = { tool = choice }) {
+                            Text(when (choice) {
+                                Tool.CONTENTS -> "目录"
+                                Tool.PROGRESS -> "进度"
+                                Tool.STYLE -> "排版"
+                            }, color = foreground)
+                        }
+                    }
                 }
             }
         }
@@ -273,6 +376,10 @@ internal fun EpubReader(host: MainActivity, model: ReaderViewModel, user: Signed
                             FilterChip(selected = style.paper == tone, onClick = { style = style.copy(paper = tone) },
                                 label = { Text(tone.label) })
                         }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(curl, { curl = it })
+                        Text("仿真翻页")
                     }
                 }
             }, confirmButton = { TextButton(onClick = { tool = null }) { Text("完成") } })
