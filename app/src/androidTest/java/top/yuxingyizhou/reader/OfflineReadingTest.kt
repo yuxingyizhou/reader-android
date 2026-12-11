@@ -30,6 +30,7 @@ import org.junit.runner.RunWith
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
+import java.util.UUID
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -45,8 +46,9 @@ class OfflineReadingTest {
         val connectivity = context.getSystemService(ConnectivityManager::class.java)
         assertEquals("Instrumentation requires airplane mode", null, connectivity.activeNetwork)
         val store = ReaderStore(context)
-        val alice = Account("offline-alice", "alice@example.invalid", System.currentTimeMillis() + 600_000)
-        val bob = alice.copy(id = "offline-bob", email = "bob@example.invalid")
+        val fixtureId = UUID.randomUUID()
+        val alice = Account("offline-alice-$fixtureId", "alice@example.invalid", System.currentTimeMillis() + 600_000)
+        val bob = alice.copy(id = "offline-bob-$fixtureId", email = "bob@example.invalid")
         val cookie = Cookie.Builder().name("__Secure-better-auth.session_token").value("offline-fixture")
             .hostOnlyDomain("read.yuxingyizhou.top").secure().httpOnly().path("/").build()
         val source = File(context.cacheDir, "reader-offline-fixture.epub")
@@ -121,6 +123,7 @@ class OfflineReadingTest {
     @Test
     fun followsReaderSessionAndShelfContracts() = runBlocking(Dispatchers.IO) {
         val seen = mutableListOf<Int>()
+        val accountId = "contract-${UUID.randomUUID()}"
         val epub = File.createTempFile("contract-", ".epub", context.cacheDir).let { file ->
             try {
                 fixture(file)
@@ -141,7 +144,7 @@ class OfflineReadingTest {
                         assertEquals("fixture-password", json.getString("password"))
                         "{}"
                     }
-                    "/api/session" -> """{"user":{"id":"contract-account","email":"fixture@example.invalid","isAnonymous":false},"expiresAt":"2099-01-01T00:00:00.000Z"}"""
+                    "/api/session" -> """{"user":{"id":"$accountId","email":"fixture@example.invalid","isAnonymous":false},"expiresAt":"2099-01-01T00:00:00.000Z"}"""
                     "/api/rpc" -> {
                         assertEquals(ORIGIN, request.header("Origin"))
                         val json = JSONObject(Buffer().apply { request.body!!.writeTo(this) }.readUtf8())
@@ -172,6 +175,19 @@ class OfflineReadingTest {
         assertEquals(setOf("entry-1", "entry-2"), shelf.map { it.entryId }.toSet())
         val remoteBook = shelf.first { it.entryId == "entry-1" }
         val version = api.versions("book-1", 1).items.single()
+        val online = ReadingSelection(remoteBook, version)
+        val temporary = store.withOnlineBook(api, online, {}) { file ->
+            val publication = store.epub.open(file)
+            try {
+                assertEquals("Reader 离线验收", publication.metadata.title)
+                assertTrue(file.readBytes().contentEquals(epub))
+                assertEquals(null, store.shelf.file(account.id, version.id))
+                file
+            } finally {
+                publication.close()
+            }
+        }
+        assertFalse(temporary.exists())
         val rejected = runCatching {
             store.download(account, api, remoteBook, version.copy(hash = "0".repeat(64))) {}
         }.exceptionOrNull()

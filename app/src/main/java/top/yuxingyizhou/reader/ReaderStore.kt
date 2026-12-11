@@ -13,7 +13,10 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Upsert
 import androidx.room.withTransaction
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
@@ -51,6 +54,25 @@ internal data class ReadingPosition(
     val progression: Double?, val updatedAt: Long
 )
 
+@Entity(primaryKeys = ["owner", "id", "hash"])
+internal data class OnlineBook(
+    val owner: String, val id: String, val hash: String, val entryId: String, val filename: String, val bytes: Long
+)
+
+internal data class OnlineHistory(
+    val id: String, val hash: String, val entryId: String, val filename: String, val bytes: Long,
+    val progression: Double?, val updatedAt: Long
+) {
+    fun file() = RemoteFile(id, filename, bytes, hash)
+}
+
+internal data class ReadingSelection(val book: LocalBook, val remote: RemoteFile? = null) {
+    constructor(shelf: ShelfBook, file: RemoteFile) : this(
+        LocalBook(shelf.owner, file.id, shelf.entryId, shelf.bookId, file.hash, file.filename,
+            shelf.title, shelf.author, false), file
+    )
+}
+
 internal data class OfflineBook(
     val owner: String, val id: String, val entryId: String?, val bookId: String?,
     val hash: String, val filename: String, val title: String, val author: String, val imported: Boolean,
@@ -74,6 +96,22 @@ internal interface ShelfDao {
     @Query("SELECT * FROM LocalBook WHERE owner = :owner AND id = :id")
     suspend fun file(owner: String, id: String): LocalBook?
 
+    @Query("SELECT * FROM ReadingPosition WHERE owner = :owner AND id = :id AND hash = :hash")
+    suspend fun position(owner: String, id: String, hash: String): ReadingPosition?
+
+    @Query("""
+        SELECT OnlineBook.id, OnlineBook.hash, OnlineBook.entryId, OnlineBook.filename, OnlineBook.bytes,
+            ReadingPosition.progression, ReadingPosition.updatedAt
+        FROM OnlineBook JOIN ReadingPosition USING (owner, id, hash)
+        JOIN ShelfBook ON ShelfBook.owner = OnlineBook.owner AND ShelfBook.entryId = OnlineBook.entryId
+        WHERE OnlineBook.owner = :owner
+        ORDER BY ReadingPosition.updatedAt DESC
+    """)
+    fun onlineHistory(owner: String): Flow<List<OnlineHistory>>
+
+    @Upsert
+    suspend fun saveOnline(book: OnlineBook)
+
     @Query("DELETE FROM ShelfBook WHERE owner = :owner")
     suspend fun deleteShelf(owner: String)
 
@@ -87,10 +125,21 @@ internal interface ShelfDao {
     suspend fun savePosition(position: ReadingPosition)
 }
 
-@Database(entities = [ShelfBook::class, LocalBook::class, ReadingPosition::class],
-    version = 1, exportSchema = false)
+@Database(entities = [ShelfBook::class, LocalBook::class, ReadingPosition::class, OnlineBook::class],
+    version = 2, exportSchema = false)
 internal abstract class ReaderDatabase : RoomDatabase() {
     abstract fun shelf(): ShelfDao
+}
+
+private val addOnlineHistory = object : Migration(1, 2) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("""
+            CREATE TABLE OnlineBook (
+                owner TEXT NOT NULL, id TEXT NOT NULL, hash TEXT NOT NULL, entryId TEXT NOT NULL,
+                filename TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY(owner, id, hash)
+            )
+        """.trimIndent())
+    }
 }
 
 internal class EpubFiles(context: Context) {
@@ -163,10 +212,39 @@ private fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
 
 internal class ReaderStore(context: Context) {
     val vault = AccountVault(context)
-    private val database = Room.databaseBuilder(context, ReaderDatabase::class.java, "reader-library.db").build()
+    private val database = Room.databaseBuilder(context, ReaderDatabase::class.java, "reader-library.db")
+        .addMigrations(addOnlineHistory).build()
     val shelf = database.shelf()
     val epub = EpubFiles(context)
     private val files = File(context.noBackupFilesDir, "reader-epub")
+    private val temporary = File(context.cacheDir, "reader-online-epub")
+
+    fun clearTemporaryBooks() {
+        temporary.listFiles()?.filter { it.isFile && it.name.startsWith("online-") && it.extension == "epub" }
+            ?.forEach { it.delete() }
+    }
+
+    suspend fun <T> withOnlineBook(api: ReaderApi, selection: ReadingSelection,
+                                   onProgress: (Float) -> Unit, use: suspend (File) -> T): T {
+        val remote = checkNotNull(selection.remote)
+        require(remote.hash.matches(Regex("[a-f0-9]{64}")))
+        var pending: File? = null
+        try {
+            withContext(Dispatchers.IO + NonCancellable) {
+                if (!temporary.isDirectory && !temporary.mkdirs() && !temporary.isDirectory) {
+                    throw IOException("无法打开临时阅读目录")
+                }
+                pending = File.createTempFile("online-", ".epub", temporary)
+            }
+            coroutineContext.ensureActive()
+            val file = checkNotNull(pending)
+            if (api.download(remote, file, onProgress) != remote.hash) throw IOException("EPUB 的 SHA-256 校验失败")
+            coroutineContext.ensureActive()
+            return use(file)
+        } finally {
+            withContext(Dispatchers.IO + NonCancellable) { pending?.delete() }
+        }
+    }
 
     suspend fun refresh(account: Account, api: ReaderApi) {
         val result = mutableListOf<ShelfBook>()
@@ -214,7 +292,7 @@ internal class ReaderStore(context: Context) {
 
     private suspend fun install(account: Account, filename: String, remoteBook: ShelfBook? = null,
                                 remoteId: String? = null, expectedHash: String? = null,
-                                transfer: (File) -> String): LocalBook {
+                                transfer: suspend (File) -> String): LocalBook {
         val directory = folder(account.id)
         val pending = File.createTempFile("incoming-", ".epub", directory)
         try {

@@ -34,7 +34,10 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
     init {
         perform {
             try {
-                val stored = withContext(Dispatchers.IO) { store.vault.read() } ?: return@perform
+                val stored = withContext(Dispatchers.IO) {
+                    store.clearTemporaryBooks()
+                    store.vault.read()
+                } ?: return@perform
                 activate(SignedIn(stored.first, ReaderApi(stored.second)))
                 restoring.value = false
                 if (network.activeNetwork != null) update(current())
@@ -144,6 +147,13 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
     fun usable(book: LocalBook) = active.value?.account?.let {
         it.id == book.owner && it.expires > System.currentTimeMillis()
     } == true
+
+    fun rejectSession(api: ReaderApi, error: ApiFailure) {
+        if (active.value?.api !== api ||
+            (error.status != 401 && error.code !in setOf("UNAUTHENTICATED", "LOGIN_REQUIRED"))) return
+        operation?.cancel()
+        viewModelScope.launch { if (active.value?.api === api) lock() }
+    }
 
     private suspend fun update(user: SignedIn) {
         if (validate(user)) withContext(Dispatchers.IO) { store.refresh(user.account, user.api) }

@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.fragment.app.FragmentContainerView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -80,7 +81,8 @@ private data class ReadingStyle(val paper: Paper, val size: Float, val spacing: 
 private enum class Tool { CONTENTS, PROGRESS, STYLE }
 
 @Composable
-internal fun EpubReader(host: MainActivity, model: ReaderViewModel, book: OfflineBook, close: () -> Unit) {
+internal fun EpubReader(host: MainActivity, model: ReaderViewModel, user: SignedIn,
+                        selection: ReadingSelection, close: () -> Unit) {
     val prefs = remember { host.getSharedPreferences("reading-style", Context.MODE_PRIVATE) }
     var style by remember {
         mutableStateOf(ReadingStyle(
@@ -90,12 +92,14 @@ internal fun EpubReader(host: MainActivity, model: ReaderViewModel, book: Offlin
         ))
     }
     val scope = rememberCoroutineScope()
-    val record = remember(book.id) { book.fileRecord() }
+    val record = selection.book
     var publication by remember { mutableStateOf<Publication?>(null) }
     var navigator by remember { mutableStateOf<EpubNavigatorFragment?>(null) }
     var locator by remember { mutableStateOf<Locator?>(null) }
     var tool by remember { mutableStateOf<Tool?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
+    val transfer = remember { kotlinx.coroutines.flow.MutableStateFlow<Float?>(null) }
+    val loadingProgress by transfer.collectAsStateWithLifecycle()
     var retry by remember { mutableStateOf(0) }
     val containerId = remember { View.generateViewId() }
     val fragmentTag = "epub-$containerId"
@@ -103,38 +107,59 @@ internal fun EpubReader(host: MainActivity, model: ReaderViewModel, book: Offlin
     val foreground = Color(style.paper.foreground)
     BackHandler(onBack = close)
 
-    LaunchedEffect(book.id, retry) {
-        var opened: Publication? = null
-        var fragment: EpubNavigatorFragment? = null
+    LaunchedEffect(selection, retry) {
         error = null
+        suspend fun display(file: java.io.File) {
+            var opened: Publication? = null
+            var fragment: EpubNavigatorFragment? = null
+            val manager = host.supportFragmentManager
+            try {
+                withContext(Dispatchers.IO + NonCancellable) {
+                    opened = model.store.epub.open(file)
+                }
+                val pub = checkNotNull(opened)
+                if (!model.usable(record)) return
+                selection.remote?.let {
+                    model.store.shelf.saveOnline(OnlineBook(record.owner, it.id, it.hash,
+                        checkNotNull(record.entryId), it.filename, it.bytes))
+                }
+                val position = model.store.shelf.position(record.owner, record.id, record.hash)
+                val initialLocation = position?.locator?.let { runCatching { Locator.fromJSON(JSONObject(it)) }.getOrNull() }
+                val factory = EpubNavigatorFactory(pub).createFragmentFactory(initialLocation,
+                    initialPreferences = style.preferences())
+                fragment = factory.instantiate(host.classLoader, EpubNavigatorFragment::class.java.name) as EpubNavigatorFragment
+                while (host.findViewById<View>(containerId) == null || manager.isStateSaved) withFrameNanos { }
+                manager.beginTransaction().add(containerId, fragment, fragmentTag).commitNow()
+                publication = pub
+                navigator = fragment
+                awaitCancellation()
+            } finally {
+                if (!manager.isDestroyed && fragment?.isAdded == true) {
+                    manager.beginTransaction().remove(fragment).commitNowAllowingStateLoss()
+                }
+                withContext(Dispatchers.IO + NonCancellable) { opened?.close() }
+            }
+        }
         try {
             if (!model.usable(record)) throw IllegalStateException("请重新登录后阅读")
-            // Close a loaded publication in finally even if the reader was dismissed during parsing.
-            withContext(Dispatchers.IO + NonCancellable) {
-                opened = model.store.epub.open(model.store.path(record))
+            if (selection.remote == null) display(model.store.path(record))
+            else {
+                transfer.value = 0f
+                model.store.withOnlineBook(user.api, selection, { transfer.value = it }) {
+                    transfer.value = null
+                    display(it)
+                }
             }
-            val pub = checkNotNull(opened)
-            if (!model.usable(record)) return@LaunchedEffect
-            val initialLocation = book.locator?.let { runCatching { Locator.fromJSON(JSONObject(it)) }.getOrNull() }
-            val factory = EpubNavigatorFactory(pub).createFragmentFactory(initialLocation,
-                initialPreferences = style.preferences())
-            val manager = host.supportFragmentManager
-            fragment = factory.instantiate(host.classLoader, EpubNavigatorFragment::class.java.name) as EpubNavigatorFragment
-            while (host.findViewById<View>(containerId) == null || manager.isStateSaved) withFrameNanos { }
-            manager.beginTransaction().add(containerId, fragment, fragmentTag).commitNow()
-            publication = pub
-            navigator = fragment
-            awaitCancellation()
         } catch (failure: CancellationException) {
             throw failure
+        } catch (failure: ApiFailure) {
+            model.rejectSession(user.api, failure)
+            error = if (failure.status == 404) "这份 EPUB 已从云端移除" else "暂时无法打开云端 EPUB"
         } catch (failure: Exception) {
-            error = failure.message?.takeIf { it.any { char -> char in '一'..'龯' } } ?: "无法打开 EPUB"
+            error = failure.message?.takeIf { it.any { char -> char in '一'..'龯' } }
+                ?: if (selection.remote == null) "无法打开 EPUB" else "无法连接云端 EPUB，请检查网络"
         } finally {
-            val manager = host.supportFragmentManager
-            if (!manager.isDestroyed && fragment?.isAdded == true) {
-                manager.beginTransaction().remove(fragment).commitNowAllowingStateLoss()
-            }
-            withContext(Dispatchers.IO + NonCancellable) { opened?.close() }
+            transfer.value = null
         }
     }
 
@@ -144,10 +169,8 @@ internal fun EpubReader(host: MainActivity, model: ReaderViewModel, book: Offlin
             if (!model.usable(record) || pub.readingOrder.none { pub.url(it) == next.href }) return@collect
             locator = next
             val serialized = next.toJSON().toString()
-            if (serialized != book.locator || next.locations.totalProgression != book.progression) {
-                model.store.shelf.savePosition(ReadingPosition(book.owner, book.id, book.hash, serialized,
-                    next.locations.totalProgression, System.currentTimeMillis()))
-            }
+            model.store.shelf.savePosition(ReadingPosition(record.owner, record.id, record.hash, serialized,
+                next.locations.totalProgression, System.currentTimeMillis()))
         }
     }
 
@@ -160,7 +183,7 @@ internal fun EpubReader(host: MainActivity, model: ReaderViewModel, book: Offlin
     Column(Modifier.fillMaxSize().background(Color(style.paper.background))) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(close) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回书架", tint = foreground) }
-            Text(book.title, Modifier.weight(1f), color = foreground, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(record.title, Modifier.weight(1f), color = foreground, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text("仅本机", color = foreground, fontSize = 12.sp, modifier = Modifier.padding(start = 10.dp, end = 5.dp))
         }
         Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -171,7 +194,13 @@ internal fun EpubReader(host: MainActivity, model: ReaderViewModel, book: Offlin
                     TextButton(onClick = { retry++ }) { Text("重试", color = foreground) }
                 }
             } else if (navigator == null) {
-                CircularProgressIndicator()
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator()
+                    loadingProgress?.let {
+                        Text("正在打开云端 EPUB ${(it * 100).roundToInt()}%", Modifier.padding(top = 12.dp),
+                            color = foreground)
+                    }
+                }
             }
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), horizontalArrangement = Arrangement.SpaceBetween,

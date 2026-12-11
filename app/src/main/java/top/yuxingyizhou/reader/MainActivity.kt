@@ -1,6 +1,7 @@
 package top.yuxingyizhou.reader
 
 import android.net.Uri
+import android.content.Context
 import android.os.Bundle
 import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
@@ -9,6 +10,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -30,6 +32,7 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -49,6 +52,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -68,12 +72,17 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -199,29 +208,39 @@ private data class DisplayBook(val remote: ShelfBook?, val local: List<OfflineBo
     val author get() = remote?.author ?: local.first().author
 }
 
+private enum class LibraryTab { BOOKS, RSS, ACCOUNT }
+
 @Composable
 private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, busy: Boolean) {
     val owner = user.account.id
     val remote by remember(owner) { model.store.shelf.shelf(owner) }.collectAsStateWithLifecycle(emptyList())
     val offline by remember(owner) { model.store.shelf.files(owner) }.collectAsStateWithLifecycle(emptyList())
+    val online by remember(owner) { model.store.shelf.onlineHistory(owner) }.collectAsStateWithLifecycle(emptyList())
     val merged = remember(remote, offline) {
         val byEntry = offline.groupBy(OfflineBook::entryId)
         val entryIds = remote.mapTo(mutableSetOf(), ShelfBook::entryId)
         remote.map { DisplayBook(it, byEntry[it.entryId].orEmpty()) } +
             offline.filter { it.entryId !in entryIds }.map { DisplayBook(null, listOf(it)) }
     }
-    var myPage by rememberSaveable { mutableStateOf(false) }
+    var tab by rememberSaveable { mutableStateOf(LibraryTab.BOOKS) }
     var query by rememberSaveable { mutableStateOf("") }
     var onlyOffline by rememberSaveable { mutableStateOf(false) }
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
-    var reading by remember { mutableStateOf<OfflineBook?>(null) }
+    var reading by remember { mutableStateOf<ReadingSelection?>(null) }
     val gridState = rememberLazyGridState()
+    val rssList = rememberLazyListState()
+    val job = rememberCoroutineScope()
+    val rss = remember(user.api) { RssController(user.api, job) { model.rejectSession(user.api, it) } }
+    val rssState by rss.state.collectAsStateWithLifecycle()
+    LaunchedEffect(rssState.message) {
+        rssState.message?.let { model.notice.value = it; rss.clearMessage() }
+    }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) model.import(uri, fileName(host, uri))
+        if (uri != null) model.import(uri, fileName(host, uri, "book.epub"))
     }
     val activeBook = reading
     if (activeBook != null) {
-        EpubReader(host, model, activeBook) { reading = null }
+        EpubReader(host, model, user, activeBook) { reading = null }
         return
     }
 
@@ -231,9 +250,14 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
         BookDetail(detail, user.api, model, busy, { selected = null }) { reading = it }
         return
     }
+    val article = rssState.selected
+    if (tab == LibraryTab.RSS && article != null) {
+        key(article.key) { RssReading(article, rssState, rss) { model.notice.value = it } }
+        return
+    }
 
     Column(Modifier.fillMaxSize()) {
-        if (myPage) {
+        if (tab == LibraryTab.ACCOUNT) {
             Column(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 24.dp, vertical = 20.dp)) {
                 Text("我的", fontSize = 38.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(28.dp))
@@ -242,13 +266,25 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
                 HorizontalDivider(Modifier.padding(vertical = 18.dp))
                 TextButton(onClick = model::signOut, enabled = !busy) { Text("退出登录") }
             }
+        } else if (tab == LibraryTab.RSS) {
+            Box(Modifier.weight(1f).fillMaxWidth()) { RssList(rss, rssState, rssList) }
         } else {
             val matches = remember(merged, query, onlyOffline) {
                 val search = query.trim()
                 merged.filter { (!onlyOffline || it.local.isNotEmpty()) &&
                     (it.title.contains(search, ignoreCase = true) || it.author.contains(search, ignoreCase = true)) }
             }
-            val recent = offline.firstOrNull { it.updatedAt != null }
+            val localRecent = offline.firstOrNull { it.updatedAt != null }
+            val onlineRecent = online.firstOrNull { recent ->
+                !onlyOffline && recent.updatedAt > (localRecent?.updatedAt ?: 0) &&
+                    remote.any { it.entryId == recent.entryId }
+            }
+            val recent = onlineRecent?.let { recent ->
+                val book = remote.first { it.entryId == recent.entryId }
+                val downloaded = offline.firstOrNull { it.entryId == book.entryId && it.hash == recent.hash }
+                downloaded?.let { ReadingSelection(it.fileRecord()) } ?: ReadingSelection(book, recent.file())
+            } ?: localRecent?.let { ReadingSelection(it.fileRecord()) }
+            val recentProgress = if (onlineRecent != null) onlineRecent.progression else localRecent?.progression
             LazyVerticalGrid(GridCells.Adaptive(101.dp), state = gridState,
                 modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 22.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -277,10 +313,11 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
                     Row(Modifier.padding(top = 10.dp).clip(RoundedCornerShape(20.dp)).background(tint)
                         .clickable { reading = recent }.fillMaxWidth().padding(15.dp),
                         verticalAlignment = Alignment.CenterVertically) {
-                        Cover(recent.title, model.store.cover(recent.fileRecord()), null, Modifier.width(60.dp))
+                        Cover(recent.book.title, model.store.cover(recent.book), null, Modifier.width(60.dp))
                         Column(Modifier.padding(start = 16.dp).weight(1f)) {
-                            Text(recent.title, fontSize = 19.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            recent.progression?.let {
+                            Text(recent.book.title, fontSize = 19.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            if (recent.remote != null) Text("在线阅读", fontSize = 12.sp, color = secondaryInk)
+                            recentProgress?.let {
                                 Text("已阅读 ${(it * 100).roundToInt()}%", color = secondaryInk, modifier = Modifier.padding(vertical = 7.dp))
                                 LinearProgressIndicator(progress = { it.toFloat() }, Modifier.fillMaxWidth())
                             }
@@ -319,18 +356,42 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
         NavigationBar(containerColor = panel, windowInsets = androidx.compose.foundation.layout.WindowInsets(0.dp)) {
             val colors = NavigationBarItemDefaults.colors(indicatorColor = tint, selectedIconColor = moss,
                 selectedTextColor = moss, unselectedIconColor = secondaryInk, unselectedTextColor = secondaryInk)
-            NavigationBarItem(selected = !myPage, onClick = { myPage = false }, label = { Text("书架") },
+            NavigationBarItem(selected = tab == LibraryTab.BOOKS, onClick = { tab = LibraryTab.BOOKS }, label = { Text("书架") },
                 icon = { Icon(Icons.AutoMirrored.Filled.List, null) }, colors = colors)
-            NavigationBarItem(selected = myPage, onClick = { myPage = true }, label = { Text("我的") },
+            NavigationBarItem(selected = tab == LibraryTab.RSS, onClick = { tab = LibraryTab.RSS }, label = { Text("订阅") },
+                icon = { SubscriptionIcon() }, colors = colors)
+            NavigationBarItem(selected = tab == LibraryTab.ACCOUNT, onClick = { tab = LibraryTab.ACCOUNT }, label = { Text("我的") },
                 icon = { Icon(Icons.Default.Person, null) }, colors = colors)
         }
     }
 }
 
 @Composable
+private fun SubscriptionIcon() {
+    val color = LocalContentColor.current
+    Canvas(Modifier.size(24.dp)) {
+        val unit = size.width / 24f
+        val origin = Offset(5f * unit, 19f * unit)
+        drawCircle(color, 1.7f * unit, origin)
+        for (radius in listOf(7f * unit, 13f * unit)) {
+            drawArc(color, -90f, 90f, false, topLeft = origin - Offset(radius, radius),
+                size = Size(radius * 2, radius * 2), style = Stroke(2f * unit, cap = StrokeCap.Round))
+        }
+    }
+}
+
+@Composable
 private fun BookDetail(book: DisplayBook, api: ReaderApi, model: ReaderViewModel, busy: Boolean,
-                       back: () -> Unit, read: (OfflineBook) -> Unit) {
+                       back: () -> Unit, read: (ReadingSelection) -> Unit) {
     var versions by remember(book.key) { mutableStateOf<List<RemoteFile>?>(null) }
+    var requested by remember(book.key) { mutableStateOf(false) }
+    val remote = book.remote
+    LaunchedEffect(book.key, busy) {
+        if (remote?.bookId != null && book.local.isEmpty() && !requested && !busy) {
+            requested = true
+            model.versions(remote) { versions = it }
+        }
+    }
     val transfer by model.transfer.collectAsState()
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -353,23 +414,25 @@ private fun BookDetail(book: DisplayBook, api: ReaderApi, model: ReaderViewModel
                         Text(file.filename, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         Text("可离线阅读", fontSize = 12.sp, color = secondaryInk)
                     }
-                    Button(onClick = { read(file) }) { Text("阅读") }
+                    Button(onClick = { read(ReadingSelection(file.fileRecord())) }) { Text("阅读") }
                 }
                 if (file.imported) {
                     TextButton(onClick = { model.upload(file.fileRecord()) }, enabled = !busy) { Text("上传到 Reader") }
                 }
             }
-            val remote = book.remote
             if (remote?.bookId != null) {
                 TextButton(onClick = { model.versions(remote) { versions = it } }, enabled = !busy) {
                     Text(if (versions == null) "查找云端 EPUB" else "重新查找")
                 }
                 versions?.let { list ->
-                    if (list.isEmpty()) Text("这本书暂无可下载的 EPUB", color = secondaryInk)
+                    if (list.isEmpty() && book.local.isEmpty()) Text("这本书暂无云端 EPUB", color = secondaryInk)
                     list.filterNot { cloud -> book.local.any { it.hash == cloud.hash } }.forEach { file ->
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text(file.filename, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            TextButton(onClick = { model.download(remote, file) }, enabled = !busy) { Text("下载") }
+                        Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
+                            Text(file.filename, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(onClick = { read(ReadingSelection(remote, file)) }, enabled = !busy) { Text("在线阅读") }
+                                TextButton(onClick = { model.download(remote, file) }, enabled = !busy) { Text("下载到本机") }
+                            }
                         }
                     }
                 }
@@ -423,9 +486,9 @@ private fun Cover(title: String, file: File?, url: String?, modifier: Modifier) 
     }
 }
 
-private fun fileName(host: MainActivity, uri: Uri): String =
+internal fun fileName(context: Context, uri: Uri, fallback: String): String =
     runCatching {
-        host.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
             if (it.moveToFirst()) it.getString(0) else null
         }
-    }.getOrNull() ?: "book.epub"
+    }.getOrNull() ?: fallback

@@ -6,6 +6,8 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import okhttp3.Cookie
 import okhttp3.CookieJar
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -26,6 +28,7 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import kotlinx.coroutines.suspendCancellableCoroutine
 
 internal const val ORIGIN = "https://read.yuxingyizhou.top"
 internal const val EPUB_LIMIT = 30L * 1024 * 1024
@@ -165,13 +168,29 @@ internal class ReaderApi(initial: List<Cookie> = emptyList(), transport: OkHttpC
         }, data.optInt("pages", 1))
     }
 
-    fun download(file: RemoteFile, destination: File, onProgress: (Float) -> Unit): String {
-        val request = request("/api/reader/uploads/${file.id}/content").build()
-        return execute(request).use { response ->
-            val body = response.body ?: throw IOException("文件响应为空")
-            body.byteStream().use { copyEpub(it, destination, file.bytes, onProgress) }
+    suspend fun download(file: RemoteFile, destination: File, onProgress: (Float) -> Unit): String =
+        suspendCancellableCoroutine { transfer ->
+            val request = request("/api/reader/uploads/${file.id}/content").build()
+            val call = client.newCall(request)
+            call.timeout().timeout(180, TimeUnit.SECONDS)
+            transfer.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    transfer.resumeWith(Result.failure(e))
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val result = runCatching {
+                        response.use {
+                            if (!transfer.isActive) throw IOException("文件读取已取消")
+                            val body = checked(it).body ?: throw IOException("文件响应为空")
+                            body.byteStream().use { input -> copyEpub(input, destination, file.bytes, onProgress) }
+                        }
+                    }
+                    transfer.resumeWith(result)
+                }
+            })
         }
-    }
 
     fun privateBook(local: LocalBook): Pair<String, String> {
         val data = rpc("prepare_private_epub", JSONObject().put("p_metadata",
@@ -216,9 +235,10 @@ internal class ReaderApi(initial: List<Cookie> = emptyList(), transport: OkHttpC
         (json("/api/rpc", JSONObject().put("method", method).put("args", args)) as JSONObject)
             .getJSONObject("data")
 
-    private fun json(path: String, body: JSONObject? = null, query: Map<String, String> = emptyMap()): Any {
+    internal fun json(path: String, body: JSONObject? = null, query: Map<String, String> = emptyMap(),
+                      method: String = if (body == null) "GET" else "POST"): Any {
         val builder = request(path, query)
-        if (body != null) builder.header("Origin", ORIGIN).post(body.toString().toRequestBody(jsonType))
+        if (body != null) builder.header("Origin", ORIGIN).method(method, body.toString().toRequestBody(jsonType))
         return execute(builder.build()).use { response ->
             JSONTokener(response.body?.string() ?: throw IOException("响应为空")).nextValue()
         }
@@ -234,7 +254,10 @@ internal class ReaderApi(initial: List<Cookie> = emptyList(), transport: OkHttpC
     private fun execute(request: Request, timeout: Long = 55): Response {
         val call = client.newCall(request)
         call.timeout().timeout(timeout, TimeUnit.SECONDS)
-        val result = call.execute()
+        return checked(call.execute())
+    }
+
+    private fun checked(result: Response): Response {
         if (result.isSuccessful) return result
         result.use {
             val code = try {
