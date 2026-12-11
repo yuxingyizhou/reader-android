@@ -61,6 +61,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -92,6 +93,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import kotlinx.coroutines.CancellationException
@@ -205,7 +208,9 @@ internal data class DisplayBook(val remote: ShelfBook?, val local: List<OfflineB
     val author get() = remote?.author ?: local.first().author
 }
 
-private enum class LibraryTab(val label: String) { HOME("首页"), BOOKS("书架"), RSS("订阅"), SEARCH("搜索"), SETTINGS("设置") }
+private enum class LibraryTab(val label: String) {
+    HOME("首页"), BOOKS("书架"), SERIES("专栏"), RSS("订阅"), SEARCH("搜索"), SETTINGS("设置")
+}
 
 @Composable
 private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, busy: Boolean) {
@@ -251,6 +256,34 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
     val favorites = remember(user.api) { RssController(user.api, job) { model.rejectSession(user.api, it) } }
     val rssState by rss.state.collectAsStateWithLifecycle()
     val saved by favorites.state.collectAsStateWithLifecycle()
+    val series = remember(user.api) {
+        SeriesController(host.applicationContext, owner, user.api, job) { model.rejectSession(user.api, it) }
+    }
+    val audio = remember(series) {
+        SeriesAudio(host.applicationContext, series, job) { model.rejectSession(user.api, it) }
+    }
+    val seriesState by series.state.collectAsStateWithLifecycle()
+    val audioState by audio.state.collectAsStateWithLifecycle()
+    val directoryList = rememberLazyListState()
+    var chapterQuery by rememberSaveable { mutableStateOf("") }
+
+    DisposableEffect(host, audio) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> audio.pause()
+                Lifecycle.Event.ON_START -> series.flushAll()
+                else -> Unit
+            }
+        }
+        host.lifecycle.addObserver(observer)
+        onDispose {
+            host.lifecycle.removeObserver(observer)
+            audio.close()
+        }
+    }
+    LaunchedEffect(tab) {
+        if (tab == LibraryTab.SERIES) series.start() else audio.pause()
+    }
 
     LaunchedEffect(rssState.message) {
         rssState.message?.let { model.notice.value = it; rss.clearMessage() }
@@ -275,13 +308,21 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
         BookDetail(detail.display, user.api, model, busy, { selected = null }) { reading = it }
         return
     }
+    val lesson = seriesState.lesson
+    if (tab == LibraryTab.SERIES && lesson != null) {
+        key(lesson.id) { SeriesLesson(lesson, seriesState, audioState, series, audio) }
+        return
+    }
     val activeArticles = if (tab == LibraryTab.RSS) rssState to rss else saved to favorites
     val article = activeArticles.first.selected
     if (article != null && (tab == LibraryTab.RSS || (tab == LibraryTab.BOOKS && section == ShelfSection.FAVORITES))) {
         key(article.key) { RssReading(article, activeArticles.first, activeArticles.second) { model.notice.value = it } }
         return
     }
-    BackHandler(tab != LibraryTab.HOME) { tab = LibraryTab.HOME }
+    BackHandler(tab != LibraryTab.HOME) {
+        if (tab == LibraryTab.SERIES && seriesState.inDirectory) series.home()
+        else tab = LibraryTab.HOME
+    }
 
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -296,6 +337,14 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
                     order, { order = it; job.launch { grid.scrollToItem(0) } }, grid, savedList, saved, favorites,
                     busy, model.store, user.api, { tab = LibraryTab.SEARCH }, model::refresh, importBook, openBook)
                 LibraryTab.RSS -> RssList(rss, rssState, rssList)
+                LibraryTab.SERIES -> SeriesBrowse(seriesState, audioState, series, audio, directoryList, chapterQuery, {
+                    chapterQuery = it
+                    job.launch { directoryList.scrollToItem(0) }
+                }) { id, chapter, kind ->
+                    chapterQuery = ""
+                    job.launch { directoryList.scrollToItem(0) }
+                    series.directory(id, chapter, kind)
+                }
                 LibraryTab.SEARCH -> LibrarySearch(query, { query = it }, books, model.store, user.api, openBook)
                 LibraryTab.SETTINGS -> ReaderSettings(user.account, busy,
                     downloads = { section = ShelfSection.BOOKS; downloads = true; tab = LibraryTab.BOOKS },
@@ -306,7 +355,7 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
         NavigationBar(containerColor = panel, windowInsets = androidx.compose.foundation.layout.WindowInsets(0.dp)) {
             val colors = NavigationBarItemDefaults.colors(indicatorColor = tint, selectedIconColor = moss,
                 selectedTextColor = moss, unselectedIconColor = secondaryInk, unselectedTextColor = secondaryInk)
-            LibraryTab.entries.forEach { destination ->
+            LibraryTab.entries.filter { it != LibraryTab.SETTINGS }.forEach { destination ->
                 NavigationBarItem(selected = tab == destination, onClick = { tab = destination },
                     label = { Text(destination.label, maxLines = 1, fontSize = 12.sp) },
                     icon = {
@@ -314,6 +363,7 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
                             LibraryTab.HOME -> Icon(Icons.Default.Home, null)
                             LibraryTab.BOOKS -> Icon(Icons.AutoMirrored.Filled.List, null)
                             LibraryTab.RSS -> SubscriptionIcon()
+                            LibraryTab.SERIES -> SeriesIcon()
                             LibraryTab.SEARCH -> Icon(Icons.Default.Search, null)
                             LibraryTab.SETTINGS -> Icon(Icons.Default.Settings, null)
                         }

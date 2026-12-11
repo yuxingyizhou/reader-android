@@ -260,7 +260,14 @@ internal class ReaderApi(initial: List<Cookie> = emptyList(), transport: OkHttpC
         return checked(call.execute())
     }
 
-    private fun checked(result: Response): Response {
+    internal fun seriesMedia(path: String, start: Long, end: Long): Call {
+        require(path.matches(Regex("/api/series/chapters/[a-f0-9]{32}/media/(pdf|audio)")))
+        return client.newCall(request(path).header("Accept", "*/*")
+            .header("Accept-Encoding", "identity").header("Range", "bytes=$start-$end").build())
+            .apply { timeout().clearTimeout() }
+    }
+
+    internal fun checked(result: Response): Response {
         if (result.isSuccessful) return result
         result.use {
             val code = try {

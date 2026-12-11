@@ -108,7 +108,15 @@ class OfflineReadingTest {
                 assertTrue(device.wait(Until.hasObject(By.text("Reader 离线验收")), 10_000))
                 assertFalse(device.hasObject(By.text("Reader 书架样书")))
                 device.pressBack()
-                tap("设置")
+                tap("首页")
+                val tabs = listOf("首页", "书架", "专栏", "订阅", "搜索")
+                val positions = tabs.map { label ->
+                    device.wait(Until.findObject(By.text(label)), 15_000).visibleBounds.centerX()
+                }
+                assertEquals(positions.sorted().distinct(), positions)
+                val settings = device.wait(Until.findObject(By.desc("阅读设置")), 15_000)
+                assertNotNull(settings)
+                settings.click()
                 assertTrue(device.wait(Until.hasObject(By.text("图书排版")), 15_000))
                 image("reader-settings.png")
                 tap("退出登录")
