@@ -1,0 +1,253 @@
+package top.yuxingyizhou.reader
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Uri
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.By
+import androidx.test.uiautomator.UiDevice
+import androidx.test.uiautomator.Until
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import okhttp3.Cookie
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.io.File
+import java.io.IOException
+import java.security.MessageDigest
+import java.util.zip.CRC32
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+@RunWith(AndroidJUnit4::class)
+class OfflineReadingTest {
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val context: Context = instrumentation.targetContext
+    private val device = UiDevice.getInstance(instrumentation)
+
+    @Test
+    fun reopensTheSameChapterOfflineAndIsolatesAccounts() = runBlocking(Dispatchers.IO) {
+        val connectivity = context.getSystemService(ConnectivityManager::class.java)
+        assertEquals("Instrumentation requires airplane mode", null, connectivity.activeNetwork)
+        val store = ReaderStore(context)
+        val alice = Account("offline-alice", "alice@example.invalid", System.currentTimeMillis() + 600_000)
+        val bob = alice.copy(id = "offline-bob", email = "bob@example.invalid")
+        val cookie = Cookie.Builder().name("__Secure-better-auth.session_token").value("offline-fixture")
+            .hostOnlyDomain("read.yuxingyizhou.top").secure().httpOnly().path("/").build()
+        val source = File(context.cacheDir, "reader-offline-fixture.epub")
+        fixture(source)
+        try {
+            store.vault.save(alice, listOf(cookie))
+            assertEquals(alice, store.vault.read()?.first)
+            val book = store.import(alice, Uri.fromFile(source), "offline-fixture.epub")
+            assertEquals("Reader 离线验收", book.title)
+            assertEquals("Reader 测试", book.author)
+            assertTrue(store.path(book).length() > 0)
+            assertEquals(book.id, store.import(alice, Uri.fromFile(source), "offline-fixture.epub").id)
+            assertTrue(store.shelf.files(bob.id).first().isEmpty())
+            assertNotEquals(store.path(book), store.path(book.copy(owner = bob.id)))
+
+            ActivityScenario.launch(MainActivity::class.java).use {
+                tap("Reader 离线验收")
+                tap("阅读")
+                tap("目录")
+                tap("第二章")
+                await { location(store, alice) == "two.xhtml" }
+                tap("排版")
+                tap("暖白")
+                tap("完成")
+                tap("下一页")
+                await { location(store, alice) == "three.xhtml" }
+            }
+            ActivityScenario.launch(MainActivity::class.java).use {
+                tap("继续阅读")
+                tap("Reader 离线验收")
+                assertTrue(device.wait(Until.hasObject(By.text("仅本机")), 15_000))
+                tap("上一页")
+                await { location(store, alice) == "two.xhtml" }
+                device.pressBack()
+                tap("我的")
+                tap("退出登录")
+                assertTrue(device.wait(Until.hasObject(By.text("登录 Reader 书架")), 15_000))
+                assertFalse(device.hasObject(By.text("Reader 离线验收")))
+            }
+            assertEquals(null, store.vault.read())
+            store.vault.save(bob, listOf(cookie))
+            ActivityScenario.launch(MainActivity::class.java).use {
+                assertTrue(device.wait(Until.hasObject(By.text("书架还是空的")), 15_000))
+                assertFalse(device.hasObject(By.text("Reader 离线验收")))
+            }
+        } finally {
+            store.vault.clear()
+            source.delete()
+        }
+    }
+
+    @Test
+    fun rejectsIncompleteTransfersAndDoesNotForwardCookies() {
+        val file = File(context.cacheDir, "partial-download.epub")
+        try {
+            val error = runCatching { copyEpub("short".byteInputStream(), file, 12) }.exceptionOrNull()
+            assertTrue(error is IOException)
+            val jar = AccountCookies(emptyList())
+            val uri = okhttp3.HttpUrl.Builder().scheme("https").host("read.yuxingyizhou.top").build()
+            val cookie = Cookie.Builder().name("session").value("fixture").hostOnlyDomain(uri.host)
+                .secure().httpOnly().build()
+            jar.saveFromResponse(uri, listOf(cookie))
+            assertEquals(listOf(cookie), jar.loadForRequest(uri))
+            assertTrue(jar.loadForRequest(uri.newBuilder().host("example.invalid").build()).isEmpty())
+            assertTrue(jar.loadForRequest(uri.newBuilder().port(8443).build()).isEmpty())
+            assertTrue(jar.loadForRequest(uri.newBuilder().scheme("http").build()).isEmpty())
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun followsReaderSessionAndShelfContracts() = runBlocking(Dispatchers.IO) {
+        val seen = mutableListOf<Int>()
+        val epub = File.createTempFile("contract-", ".epub", context.cacheDir).let { file ->
+            try {
+                fixture(file)
+                file.readBytes()
+            } finally {
+                file.delete()
+            }
+        }
+        val sha = MessageDigest.getInstance("SHA-256").digest(epub).joinToString("") { "%02x".format(it) }
+        val api = ReaderApi(transport = OkHttpClient.Builder().addInterceptor { chain ->
+                val request = chain.request()
+                val response = Response.Builder().request(request).protocol(Protocol.HTTP_1_1).message("OK").code(200)
+                val body = when (request.url.encodedPath) {
+                    "/api/auth/sign-in/email" -> {
+                        assertEquals(ORIGIN, request.header("Origin"))
+                        val json = JSONObject(Buffer().apply { request.body!!.writeTo(this) }.readUtf8())
+                        assertEquals("fixture@example.invalid", json.getString("email"))
+                        assertEquals("fixture-password", json.getString("password"))
+                        "{}"
+                    }
+                    "/api/session" -> """{"user":{"id":"contract-account","email":"fixture@example.invalid","isAnonymous":false},"expiresAt":"2099-01-01T00:00:00.000Z"}"""
+                    "/api/rpc" -> {
+                        assertEquals(ORIGIN, request.header("Origin"))
+                        val json = JSONObject(Buffer().apply { request.body!!.writeTo(this) }.readUtf8())
+                        assertEquals("my_personal_shelf", json.getString("method"))
+                        val args = json.getJSONObject("args")
+                        val page = args.getInt("p_page")
+                        seen += page
+                        assertEquals("all", args.getString("p_status"))
+                        """{"data":{"items":[{"id":"entry-$page","bookId":"book-$page","title":"验收第${page}册","author":"测试","addedAt":"2026-12-11"}],"pages":2}}"""
+                    }
+                    "/api/reader/uploads" -> {
+                        assertEquals("book-1", request.url.queryParameter("bookId"))
+                        """{"items":[{"id":"upload-1","bookId":"book-1","filename":"sample.epub","sha256":"$sha","bytes":${epub.size},"mine":true}],"pages":1}"""
+                    }
+                    "/api/reader/uploads/upload-1/content" -> {
+                        return@addInterceptor response.body(epub.toResponseBody("application/epub+zip".toMediaType())).build()
+                    }
+                    else -> error("Unexpected request: ${request.url.encodedPath}")
+                }
+                response.body(body.toResponseBody("application/json".toMediaType())).build()
+            })
+        api.signIn("fixture@example.invalid", "fixture-password")
+        val account = checkNotNull(api.session())
+        val store = ReaderStore(context)
+        store.refresh(account, api)
+        assertEquals(listOf(1, 2), seen)
+        val shelf = store.shelf.shelf(account.id).first()
+        assertEquals(setOf("entry-1", "entry-2"), shelf.map { it.entryId }.toSet())
+        val remoteBook = shelf.first { it.entryId == "entry-1" }
+        val version = api.versions("book-1", 1).items.single()
+        val rejected = runCatching {
+            store.download(account, api, remoteBook, version.copy(hash = "0".repeat(64))) {}
+        }.exceptionOrNull()
+        assertTrue(rejected is IOException)
+        val downloaded = store.download(account, api, remoteBook, version) {}
+        assertEquals(sha, downloaded.hash)
+        assertEquals("entry-1", downloaded.entryId)
+        assertTrue(store.path(downloaded).readBytes().contentEquals(epub))
+    }
+
+    private fun tap(text: String) {
+        val element = device.wait(Until.findObject(By.text(text)), 20_000)
+        assertNotNull("Missing UI text: $text", element)
+        element?.click()
+    }
+
+    private suspend fun location(store: ReaderStore, account: Account): String? =
+        store.shelf.files(account.id).first().firstOrNull()?.locator?.let { JSONObject(it).getString("href") }
+
+    private suspend fun await(condition: suspend () -> Boolean) {
+        for (attempt in 1..100) {
+            if (condition()) return
+            kotlinx.coroutines.delay(200)
+        }
+        throw AssertionError("Expected reading position was not saved")
+    }
+}
+
+private fun fixture(file: File) {
+    ZipOutputStream(file.outputStream()).use { zip ->
+        fun add(path: String, text: String, stored: Boolean = false) {
+            val bytes = text.encodeToByteArray()
+            val entry = ZipEntry(path)
+            if (stored) {
+                entry.method = ZipEntry.STORED
+                entry.size = bytes.size.toLong()
+                entry.crc = CRC32().also { it.update(bytes) }.value
+            }
+            zip.putNextEntry(entry)
+            zip.write(bytes)
+            zip.closeEntry()
+        }
+        add("mimetype", "application/epub+zip", true)
+        add("META-INF/container.xml", """
+          <?xml version="1.0" encoding="utf-8"?>
+          <container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0">
+            <rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles>
+          </container>
+        """.trimIndent())
+        add("book.opf", """
+          <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="book">
+            <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+              <dc:identifier id="book">urn:reader:test:offline</dc:identifier>
+              <dc:title>Reader 离线验收</dc:title><dc:creator>Reader 测试</dc:creator><dc:language>zh-CN</dc:language>
+              <meta property="dcterms:modified">2026-12-11T00:00:00Z</meta>
+            </metadata>
+            <manifest>
+              <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+              <item id="first" href="one.xhtml" media-type="application/xhtml+xml"/>
+              <item id="second" href="two.xhtml" media-type="application/xhtml+xml"/>
+              <item id="third" href="three.xhtml" media-type="application/xhtml+xml"/>
+            </manifest><spine><itemref idref="first"/><itemref idref="second"/><itemref idref="third"/></spine>
+          </package>
+        """.trimIndent())
+        add("nav.xhtml", """
+          <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="zh-CN">
+            <head><title>目录</title></head><body><nav epub:type="toc"><ol>
+              <li><a href="one.xhtml">第一章</a></li><li><a href="two.xhtml">第二章</a></li>
+              <li><a href="three.xhtml">第三章</a></li>
+            </ol></nav></body>
+          </html>
+        """.trimIndent())
+        for ((path, title) in listOf("one" to "第一章", "two" to "第二章", "three" to "第三章")) {
+            add("$path.xhtml",
+                """<html xmlns="http://www.w3.org/1999/xhtml" lang="zh-CN"><head><title>$title</title></head>
+                    <body><h1>$title</h1><p>一册用来检查断网后仍然可以打开的中文样书。</p></body></html>""")
+        }
+    }
+}

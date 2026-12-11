@@ -1,0 +1,273 @@
+@file:OptIn(org.readium.r2.shared.ExperimentalReadiumApi::class)
+
+package top.yuxingyizhou.reader
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.room.Dao
+import androidx.room.Database
+import androidx.room.Entity
+import androidx.room.Query
+import androidx.room.Room
+import androidx.room.RoomDatabase
+import androidx.room.Upsert
+import androidx.room.withTransaction
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
+import org.readium.r2.shared.publication.Publication
+import org.readium.r2.shared.publication.services.cover
+import org.readium.r2.shared.publication.services.isRestricted
+import org.readium.r2.shared.util.http.DefaultHttpClient
+import org.readium.r2.shared.util.getOrElse
+import org.readium.r2.shared.util.toUrl
+import org.readium.r2.shared.util.asset.AssetRetriever
+import org.readium.r2.streamer.PublicationOpener
+import org.readium.r2.streamer.parser.DefaultPublicationParser
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.security.MessageDigest
+import java.util.zip.ZipFile
+import kotlin.coroutines.coroutineContext
+
+@Entity(primaryKeys = ["owner", "entryId"])
+internal data class ShelfBook(
+    val owner: String, val entryId: String, val bookId: String?, val title: String, val author: String,
+    val coverUrl: String?, val privateCoverUrl: String?, val intro: String?, val addedAt: String
+)
+
+@Entity(primaryKeys = ["owner", "id"])
+internal data class LocalBook(
+    val owner: String, val id: String, val entryId: String?, val bookId: String?,
+    val hash: String, val filename: String, val title: String, val author: String, val imported: Boolean
+)
+
+@Entity(primaryKeys = ["owner", "id", "hash"])
+internal data class ReadingPosition(
+    val owner: String, val id: String, val hash: String, val locator: String,
+    val progression: Double?, val updatedAt: Long
+)
+
+internal data class OfflineBook(
+    val owner: String, val id: String, val entryId: String?, val bookId: String?,
+    val hash: String, val filename: String, val title: String, val author: String, val imported: Boolean,
+    val locator: String?, val progression: Double?, val updatedAt: Long?
+) {
+    fun fileRecord() = LocalBook(owner, id, entryId, bookId, hash, filename, title, author, imported)
+}
+
+@Dao
+internal interface ShelfDao {
+    @Query("SELECT * FROM ShelfBook WHERE owner = :owner ORDER BY addedAt DESC, entryId")
+    fun shelf(owner: String): Flow<List<ShelfBook>>
+
+    @Query("""
+        SELECT LocalBook.*, ReadingPosition.locator, ReadingPosition.progression, ReadingPosition.updatedAt
+        FROM LocalBook LEFT JOIN ReadingPosition USING (owner, id, hash)
+        WHERE LocalBook.owner = :owner ORDER BY ReadingPosition.updatedAt DESC, LocalBook.title
+    """)
+    fun files(owner: String): Flow<List<OfflineBook>>
+
+    @Query("SELECT * FROM LocalBook WHERE owner = :owner AND id = :id")
+    suspend fun file(owner: String, id: String): LocalBook?
+
+    @Query("DELETE FROM ShelfBook WHERE owner = :owner")
+    suspend fun deleteShelf(owner: String)
+
+    @Upsert
+    suspend fun saveShelf(books: List<ShelfBook>)
+
+    @Upsert
+    suspend fun saveFile(file: LocalBook)
+
+    @Upsert
+    suspend fun savePosition(position: ReadingPosition)
+}
+
+@Database(entities = [ShelfBook::class, LocalBook::class, ReadingPosition::class],
+    version = 1, exportSchema = false)
+internal abstract class ReaderDatabase : RoomDatabase() {
+    abstract fun shelf(): ShelfDao
+}
+
+internal class EpubFiles(context: Context) {
+    private val resolver = context.contentResolver
+    private val http = DefaultHttpClient()
+    private val retriever = AssetRetriever(resolver, http)
+    private val opener = PublicationOpener(DefaultPublicationParser(context, http, retriever, pdfFactory = null))
+
+    suspend fun open(file: File): Publication {
+        verifyArchive(file)
+        val asset = retriever.retrieve(file.toUrl()).getOrElse { throw IOException("无法读取 EPUB 文件") }
+        val publication = opener.open(asset, allowUserInteraction = false).getOrElse {
+            asset.close()
+            throw IOException("无法解析 EPUB 文件")
+        }
+        if (publication.isRestricted || publication.readingOrder.isEmpty()) {
+            publication.close()
+            throw IOException("这份书籍无法离线阅读")
+        }
+        return publication
+    }
+
+    fun read(uri: Uri) = resolver.openInputStream(uri) ?: throw IOException("无法打开所选文件")
+
+    private fun verifyArchive(file: File) {
+        ZipFile(file).use { zip ->
+            val type = zip.getEntry("mimetype") ?: throw IOException("请选择有效的 EPUB 文件")
+            if (type.size != 20L || zip.getInputStream(type).use { it.readBytes().decodeToString() } != "application/epub+zip" ||
+                zip.getEntry("META-INF/container.xml") == null) throw IOException("请选择有效的 EPUB 文件")
+            if (zip.size() > 12_000) throw IOException("EPUB 内文件过多")
+            var expanded = 0L
+            val entries = zip.entries()
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
+                if (entry.size !in 0..(150L * 1024 * 1024) || entry.name.startsWith('/') ||
+                    '\\' in entry.name || entry.name.split('/').any { it == ".." || it == "." }) {
+                    throw IOException("EPUB 包含不受支持的资源")
+                }
+                expanded += entry.size
+                if (expanded > 150L * 1024 * 1024) throw IOException("EPUB 展开后超过 150 MiB")
+            }
+        }
+    }
+}
+
+internal fun copyEpub(input: InputStream, file: File, expectedBytes: Long? = null,
+                     onProgress: (Float) -> Unit = {}): String {
+    if (expectedBytes != null && expectedBytes !in 1..EPUB_LIMIT) throw IOException("单份 EPUB 最多 30 MiB")
+    val hash = MessageDigest.getInstance("SHA-256")
+    var size = 0L
+    file.outputStream().buffered().use { output ->
+        val buffer = ByteArray(64 * 1024)
+        while (true) {
+            val count = input.read(buffer)
+            if (count == -1) break
+            size += count
+            if (size > EPUB_LIMIT || (expectedBytes != null && size > expectedBytes)) {
+                throw IOException("EPUB 大小校验失败")
+            }
+            hash.update(buffer, 0, count)
+            output.write(buffer, 0, count)
+            if (expectedBytes != null) onProgress(size.toFloat() / expectedBytes)
+        }
+    }
+    if (size == 0L || (expectedBytes != null && size != expectedBytes)) throw IOException("EPUB 下载不完整")
+    return hash.digest().hex()
+}
+
+private fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
+
+internal class ReaderStore(context: Context) {
+    val vault = AccountVault(context)
+    private val database = Room.databaseBuilder(context, ReaderDatabase::class.java, "reader-library.db").build()
+    val shelf = database.shelf()
+    val epub = EpubFiles(context)
+    private val files = File(context.noBackupFilesDir, "reader-epub")
+
+    suspend fun refresh(account: Account, api: ReaderApi) {
+        val result = mutableListOf<ShelfBook>()
+        var page = 1
+        do {
+            coroutineContext.ensureActive()
+            val remote = api.shelf(account.id, page++)
+            result += remote.items
+        } while (page <= remote.pages)
+        database.withTransaction {
+            shelf.deleteShelf(account.id)
+            shelf.saveShelf(result.distinctBy(ShelfBook::entryId))
+        }
+    }
+
+    fun path(book: LocalBook) = File(folder(book.owner), "${book.hash}.epub")
+    fun cover(book: LocalBook) = File(folder(book.owner), "${book.hash}.jpg").takeIf(File::isFile)
+    fun remoteCover(book: ShelfBook) = File(folder(book.owner), "cover-${digest(book.privateCoverUrl ?: book.entryId)}.img")
+
+    suspend fun cachedCover(book: ShelfBook, api: ReaderApi): File? = withContext(Dispatchers.IO) {
+        val cover = remoteCover(book)
+        if (cover.isFile) return@withContext cover
+        val bytes = book.privateCoverUrl?.let(api::privateCover) ?: return@withContext null
+        val pending = File.createTempFile("cover-", ".part", folder(book.owner))
+        try {
+            pending.writeBytes(bytes)
+            if (pending.renameTo(cover) || cover.isFile) cover else null
+        } finally {
+            pending.delete()
+        }
+    }
+
+    suspend fun download(account: Account, api: ReaderApi, book: ShelfBook, remote: RemoteFile,
+                         onProgress: (Float) -> Unit): LocalBook {
+        require(book.owner == account.id && remote.id.isNotBlank() && remote.hash.matches(Regex("[a-f0-9]{64}")))
+        return install(account, remote.filename, book, remote.id, remote.hash) { pending ->
+            api.download(remote, pending, onProgress)
+        }
+    }
+
+    suspend fun import(account: Account, uri: Uri, filename: String): LocalBook =
+        install(account, filename) { pending ->
+            epub.read(uri).use { copyEpub(it, pending) }
+        }
+
+    private suspend fun install(account: Account, filename: String, remoteBook: ShelfBook? = null,
+                                remoteId: String? = null, expectedHash: String? = null,
+                                transfer: (File) -> String): LocalBook {
+        val directory = folder(account.id)
+        val pending = File.createTempFile("incoming-", ".epub", directory)
+        try {
+            val hash = transfer(pending)
+            if (expectedHash != null && hash != expectedHash) throw IOException("EPUB 的 SHA-256 校验失败")
+            val id = remoteId ?: "local-$hash"
+            shelf.file(account.id, id)?.let { if (it.hash == hash && path(it).isFile) return it }
+            val publication = epub.open(pending)
+            try {
+                coroutineContext.ensureActive()
+                val safeFilename = filename.substringAfterLast('/').substringAfterLast('\\')
+                    .filterNot(Char::isISOControl).take(160).ifBlank { "book.epub" }
+                val record = LocalBook(account.id, id, remoteBook?.entryId, remoteBook?.bookId, hash,
+                    safeFilename, publication.metadata.title?.take(200)?.takeIf(String::isNotBlank)
+                        ?: remoteBook?.title ?: safeFilename.substringBeforeLast('.'),
+                    publication.metadata.authors.joinToString("、") { it.name }.take(200)
+                        .ifBlank { remoteBook?.author.orEmpty() }, remoteBook == null)
+                val cover = File(directory, "$hash.jpg")
+                if (!cover.isFile) {
+                    publication.cover()?.let { bitmap ->
+                        val draft = File.createTempFile("cover-", ".part", directory)
+                        try {
+                            draft.outputStream().use { bitmap.compress(Bitmap.CompressFormat.JPEG, 86, it) }
+                            if (draft.length() > 0) draft.renameTo(cover)
+                        } finally {
+                            draft.delete()
+                        }
+                    }
+                }
+                val final = path(record)
+                if (!pending.renameTo(final) && !final.isFile) throw IOException("无法保存 EPUB")
+                shelf.saveFile(record)
+                return record
+            } finally {
+                publication.close()
+            }
+        } finally {
+            pending.delete()
+        }
+    }
+
+    suspend fun upload(api: ReaderApi, book: LocalBook) {
+        val linked = if (book.entryId != null && book.bookId != null) book else {
+            val (entry, id) = api.privateBook(book)
+            book.copy(entryId = entry, bookId = id).also { shelf.saveFile(it) }
+        }
+        api.upload(checkNotNull(linked.bookId), checkNotNull(linked.entryId), linked, path(linked))
+    }
+
+    private fun folder(owner: String) = File(files, digest(owner)).apply {
+        if (!isDirectory && !mkdirs() && !isDirectory) throw IOException("无法打开离线书库")
+    }
+
+    private fun digest(value: String) = MessageDigest.getInstance("SHA-256")
+        .digest(value.encodeToByteArray()).hex()
+}
