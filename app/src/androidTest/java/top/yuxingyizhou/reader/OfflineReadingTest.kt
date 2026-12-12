@@ -148,9 +148,39 @@ class OfflineReadingTest {
         val cloud = listOf(RemoteReadingProgress("cloud", "hash", "upload", 0.7, 6),
             RemoteReadingProgress("completed-on-web", "hash", null, 1.0, 9),
             RemoteReadingProgress("local", "hash", "upload", 0.2, 3))
-        val featured = inProgressBooks(books, cloud)
+        val featured = inProgressBooks(books, cloud, "owner")
         assertEquals(listOf("cloud", "local"), featured.map { it.display.key })
         assertEquals(listOf(0.7, 0.4), featured.map { it.progress })
+    }
+
+    @Test
+    fun cloudCarouselWorksBeforeShelfLoads() = runBlocking(Dispatchers.IO) {
+        val remote = RemoteReadingProgress("book", "hash", "upload", 0.4, 8,
+            "云端图书", "作者", null, "/api/cover/book")
+        val older = RemoteReadingProgress("older", "hash", "other", 0.7, 4, "上次阅读")
+        val finished = remote.copy(bookId = "finished", progress = 1.0, updatedAt = 10)
+        val history = listOf(remote, older, finished)
+        val before = inProgressBooks(emptyList(), history, "owner")
+        assertEquals(listOf("book", "older"), before.map { it.key })
+        assertEquals("云端图书", before.first().display.title)
+        assertEquals("/api/cover/book", before.first().display.remote?.privateCoverUrl)
+        assertEquals(remote, before.first().cloud)
+
+        val shelf = remote.homeShelf("owner").copy(entryId = "entry", title = "书架图书")
+        val stored = HomeBook(DisplayBook(shelf, emptyList()), null, null, null, 1)
+        val after = inProgressBooks(listOf(stored), history, "owner")
+        assertEquals(before.map { it.key }, after.map { it.key })
+        assertEquals("书架图书", after.first().display.title)
+        assertEquals("entry", after.first().display.key)
+
+        val store = ReaderStore(context)
+        val accountId = UUID.randomUUID().toString()
+        store.shelf.saveOnline(OnlineBook(accountId, "upload", "hash", "book", "book.epub", 100))
+        store.shelf.savePosition(ReadingPosition(accountId, "upload", "hash", "{}", 0.6, 9))
+        val device = store.shelf.onlineHistory(accountId).first()
+        val resumed = inProgressBooks(emptyList(), history, accountId, device).first()
+        assertEquals(0.6, resumed.progress)
+        assertEquals("upload", resumed.reading?.remote?.id)
     }
 
     private fun image(name: String) {
@@ -216,6 +246,9 @@ class OfflineReadingTest {
                         assertEquals("all", args.getString("p_status"))
                         """{"data":{"items":[{"id":"entry-$page","bookId":"book-$page","title":"验收第${page}册","author":"测试","addedAt":"2026-12-11"}],"pages":2}}"""
                     }
+                    "/api/reader/recent" -> {
+                        """{"items":[{"scope":{"bookId":"book-1","hash":"$sha"},"title":"书名","author":"作者","position":{"progress":0.4},"updatedAt":42,"uploadId":"upload-1","cover":{"coverUrl":"https://example.invalid/cover.jpg","localCoverUrl":"/api/cover/book-1"}}],"nextCursor":null}"""
+                    }
                     "/api/reader/uploads" -> {
                         assertEquals("book-1", request.url.queryParameter("bookId"))
                         """{"items":[{"id":"upload-1","bookId":"book-1","filename":"sample.epub","sha256":"$sha","bytes":${epub.size},"mine":true}],"pages":1}"""
@@ -229,6 +262,13 @@ class OfflineReadingTest {
             })
         api.signIn("fixture@example.invalid", "fixture-password")
         val account = checkNotNull(api.session())
+        val recent = api.recentReading().single()
+        assertEquals("书名", recent.title)
+        assertEquals("作者", recent.author)
+        assertEquals("https://example.invalid/cover.jpg", recent.coverUrl)
+        assertEquals("/api/cover/book-1", recent.privateCoverUrl)
+        assertEquals("upload-1", api.readingVersion(recent)?.id)
+        assertEquals(null, api.readingVersion(recent.copy(hash = "different")))
         val store = ReaderStore(context)
         store.refresh(account, api)
         assertEquals(listOf(1, 2), seen)

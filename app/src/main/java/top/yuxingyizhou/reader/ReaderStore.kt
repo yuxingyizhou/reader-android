@@ -104,7 +104,6 @@ internal interface ShelfDao {
         SELECT OnlineBook.id, OnlineBook.hash, OnlineBook.entryId, OnlineBook.filename, OnlineBook.bytes,
             ReadingPosition.progression, ReadingPosition.updatedAt
         FROM OnlineBook JOIN ReadingPosition USING (owner, id, hash)
-        JOIN ShelfBook ON ShelfBook.owner = OnlineBook.owner AND ShelfBook.entryId = OnlineBook.entryId
         WHERE OnlineBook.owner = :owner
         ORDER BY ReadingPosition.updatedAt DESC
     """)

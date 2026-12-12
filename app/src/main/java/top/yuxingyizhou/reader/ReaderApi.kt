@@ -120,7 +120,9 @@ internal class ApiFailure(val status: Int, val code: String?) : IOException(code
 internal data class RemotePage<T>(val items: List<T>, val pages: Int)
 internal data class RemoteFile(val id: String, val filename: String, val bytes: Long, val hash: String)
 internal data class RemoteReadingProgress(val bookId: String, val hash: String, val uploadId: String?,
-                                          val progress: Double, val updatedAt: Long)
+                                          val progress: Double, val updatedAt: Long, val title: String = "",
+                                          val author: String = "", val coverUrl: String? = null,
+                                          val privateCoverUrl: String? = null)
 
 internal class ReaderApi(initial: List<Cookie> = emptyList(), transport: OkHttpClient.Builder = OkHttpClient.Builder()) {
     private val cookies = AccountCookies(initial)
@@ -171,8 +173,10 @@ internal class ReaderApi(initial: List<Cookie> = emptyList(), transport: OkHttpC
             page.getJSONArray("items").objects().forEach { item ->
                 val scope = item.getJSONObject("scope")
                 val progress = item.getJSONObject("position").getDouble("progress")
+                val cover = item.optJSONObject("cover")
                 if (progress in 0.0..1.0) add(RemoteReadingProgress(scope.getString("bookId"), scope.getString("hash"),
-                    item.stringOrNull("uploadId"), progress, item.getLong("updatedAt")))
+                    item.stringOrNull("uploadId"), progress, item.getLong("updatedAt"), item.optString("title"),
+                    item.optString("author"), cover?.stringOrNull("coverUrl"), cover?.stringOrNull("localCoverUrl")))
             }
             cursor = page.stringOrNull("nextCursor")?.takeIf(seenCursors::add)
         } while (cursor != null)
@@ -186,6 +190,16 @@ internal class ReaderApi(initial: List<Cookie> = emptyList(), transport: OkHttpC
             RemoteFile(it.getString("id"), it.getString("filename"), it.getLong("bytes"),
                 it.getString("sha256"))
         }, data.optInt("pages", 1))
+    }
+
+    fun readingVersion(progress: RemoteReadingProgress): RemoteFile? {
+        val uploadId = progress.uploadId ?: return null
+        var page = 1
+        do {
+            val versions = versions(progress.bookId, page++)
+            versions.items.firstOrNull { it.id == uploadId && it.hash == progress.hash }?.let { return it }
+        } while (page <= versions.pages)
+        return null
     }
 
     suspend fun download(file: RemoteFile, destination: File, onProgress: (Float) -> Unit): String =

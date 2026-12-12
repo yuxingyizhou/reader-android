@@ -64,13 +64,27 @@ import kotlin.math.roundToInt
 
 internal data class HomeBook(val display: DisplayBook, val reading: ReadingSelection?,
                              val progress: Double?, val lastReadAt: Long?, val addedAt: Long,
-                             val cloud: RemoteReadingProgress? = null)
+                             val cloud: RemoteReadingProgress? = null) {
+    val bookId get() = display.remote?.bookId ?: display.local.firstOrNull()?.bookId
+    val key get() = bookId ?: display.key
+}
 
-internal fun inProgressBooks(books: List<HomeBook>, cloud: List<RemoteReadingProgress>): List<HomeBook> {
+internal fun RemoteReadingProgress.homeShelf(owner: String) =
+    ShelfBook(owner, bookId, bookId, title, author, coverUrl, privateCoverUrl, null, "")
+
+internal fun inProgressBooks(books: List<HomeBook>, cloud: List<RemoteReadingProgress>, owner: String,
+                             online: List<OnlineHistory> = emptyList()): List<HomeBook> {
     val latestCloud = cloud.sortedByDescending(RemoteReadingProgress::updatedAt)
         .distinctBy(RemoteReadingProgress::bookId).associateBy(RemoteReadingProgress::bookId)
-    return books.map { book ->
-        val saved = latestCloud[book.display.remote?.bookId]
+    val known = books.mapNotNullTo(hashSetOf(), HomeBook::bookId)
+    val recent = latestCloud.values.filter { it.bookId !in known && it.title.isNotBlank() }.map { saved ->
+        val shelf = saved.homeShelf(owner)
+        val device = online.firstOrNull { it.entryId == saved.bookId }
+        HomeBook(DisplayBook(shelf, emptyList()), device?.let { ReadingSelection(shelf, it.file()) },
+            device?.progression, device?.updatedAt, 0)
+    }
+    return (books + recent).map { book ->
+        val saved = latestCloud[book.bookId]
         if (saved == null || saved.updatedAt <= (book.lastReadAt ?: 0)) book
         else {
             val offline = book.display.local.firstOrNull { it.hash == saved.hash }
@@ -78,13 +92,13 @@ internal fun inProgressBooks(books: List<HomeBook>, cloud: List<RemoteReadingPro
                 ?: book.reading?.takeIf { it.book.hash == saved.hash }?.copy(resume = saved)
             book.copy(reading = selection, progress = saved.progress, lastReadAt = saved.updatedAt, cloud = saved)
         }
-    }.filter { book -> book.progress?.let { it > 0.0 && it < 1.0 } == true }
-        .sortedByDescending { it.lastReadAt ?: 0L }
+    }.sortedByDescending { it.lastReadAt ?: 0L }.distinctBy(HomeBook::key)
+        .filter { book -> book.progress?.let { it > 0.0 && it < 1.0 } == true }
 }
 
 @Composable
 internal fun ReaderHome(books: List<HomeBook>, api: ReaderApi, store: ReaderStore,
-                        total: Int, downloads: Int, busy: Boolean, loadActivity: () -> Map<String, Int>,
+                        total: Int, downloads: Int, busy: Boolean, openingBook: Boolean, loadActivity: () -> Map<String, Int>,
                         settings: () -> Unit, showShelf: () -> Unit, open: (HomeBook, Boolean) -> Unit) {
     val context = LocalContext.current
     val activity by produceState<Map<String, Int>?>(null, api) {
@@ -119,7 +133,7 @@ internal fun ReaderHome(books: List<HomeBook>, api: ReaderApi, store: ReaderStor
                 }
             }
         } else {
-            HomeCovers(books, api, store, busy, open)
+            HomeCovers(books, api, store, openingBook, open)
         }
         val days = activity
         if (days != null) {
@@ -142,14 +156,14 @@ internal fun ReaderHome(books: List<HomeBook>, api: ReaderApi, store: ReaderStor
 }
 
 @Composable
-private fun HomeCovers(books: List<HomeBook>, api: ReaderApi, store: ReaderStore, busy: Boolean,
+private fun HomeCovers(books: List<HomeBook>, api: ReaderApi, store: ReaderStore, openingBook: Boolean,
                        open: (HomeBook, Boolean) -> Unit) {
     val pager = rememberPagerState { books.size }
     val coroutine = rememberCoroutineScope()
     val activeIndex = pager.currentPage.coerceIn(0, books.lastIndex)
     val active = books[activeIndex]
     val colors = remember { androidx.compose.runtime.mutableStateMapOf<String, Color>() }
-    val coverTone = colors[active.display.key] ?: fallbackCoverColor(active.display.title)
+    val coverTone = colors[active.key] ?: fallbackCoverColor(active.display.title)
     val tone by animateColorAsState(coverTone, label = "书封颜色")
     val paper = MaterialTheme.colorScheme.surface
     val scene = RoundedCornerShape(26.dp)
@@ -157,7 +171,7 @@ private fun HomeCovers(books: List<HomeBook>, api: ReaderApi, store: ReaderStore
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
         Column(Modifier.background(Brush.verticalGradient(
             listOf(lerp(paper, tone, .25f), lerp(paper, tone, .13f), paper))), horizontalAlignment = Alignment.CenterHorizontally) {
-            HorizontalPager(state = pager, key = { books[it].display.key }, modifier = Modifier.fillMaxWidth()) { page ->
+            HorizontalPager(state = pager, key = { books[it].key }, modifier = Modifier.fillMaxWidth()) { page ->
                 val book = books[page]
                 val neighborIndex = if (page < books.lastIndex) page + 1 else page - 1
                 val neighbor = books.getOrNull(neighborIndex)
@@ -174,7 +188,7 @@ private fun HomeCovers(books: List<HomeBook>, api: ReaderApi, store: ReaderStore
                         }
                         Box(Modifier.shadow(18.dp, binding).clip(binding)
                             .clickable(onClickLabel = "打开书籍详情") { open(book, false) }) {
-                            ShelfCover(book.display, api, store, Modifier.width(width)) { colors[book.display.key] = it }
+                            ShelfCover(book.display, api, store, Modifier.width(width)) { colors[book.key] = it }
                             Box(Modifier.matchParentSize().background(Brush.horizontalGradient(
                                 0f to Color.Black.copy(alpha = .18f), .045f to Color.White.copy(alpha = .15f),
                                 .095f to Color.Transparent, 1f to Color.Transparent)))
@@ -203,7 +217,7 @@ private fun HomeCovers(books: List<HomeBook>, api: ReaderApi, store: ReaderStore
                     if (meta.isNotEmpty()) Text(meta.joinToString(" · "), Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
                         fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
-                    Button(onClick = { open(book, true) }, enabled = !busy,
+                    Button(onClick = { open(book, true) }, enabled = !openingBook,
                         modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 16.dp).fillMaxWidth()) {
                         Text("继续阅读")
                     }

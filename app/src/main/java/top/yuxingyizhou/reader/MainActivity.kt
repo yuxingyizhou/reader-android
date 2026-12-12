@@ -225,13 +225,19 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
         val files = offline.groupBy(OfflineBook::entryId)
         val history = online.groupBy(OnlineHistory::entryId)
         val entryIds = remote.mapTo(mutableSetOf(), ShelfBook::entryId)
-        val combined = remote.map { DisplayBook(it, files[it.entryId].orEmpty()) } +
-            offline.filter { it.entryId !in entryIds }.groupBy { it.entryId ?: it.id }.values.map { DisplayBook(null, it) }
+        val booksById = remote.mapNotNullTo(hashSetOf(), ShelfBook::bookId)
+        val combined = remote.map { shelf ->
+            val versions = (files[shelf.entryId].orEmpty() + shelf.bookId?.let { files[it] }.orEmpty())
+                .distinctBy(OfflineBook::id).sortedByDescending(OfflineBook::updatedAt)
+            DisplayBook(shelf, versions)
+        } + offline.filter { it.entryId !in entryIds && it.entryId !in booksById }
+            .groupBy { it.entryId ?: it.id }.values.map { DisplayBook(null, it) }
         combined.map { display ->
             val local = display.local.firstOrNull()
             val addedAt = display.remote?.addedAt?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() }
                 ?: (local?.let { model.store.path(it.fileRecord()).lastModified() } ?: 0L)
-            val latestOnline = history[display.key]?.firstOrNull()
+            val latestOnline = listOfNotNull(history[display.key]?.firstOrNull(),
+                history[display.remote?.bookId]?.firstOrNull()).maxByOrNull(OnlineHistory::updatedAt)
                 ?.takeIf { it.updatedAt > (local?.updatedAt ?: 0L) }
             if (latestOnline != null && display.remote != null) {
                 val downloaded = display.local.firstOrNull { it.hash == latestOnline.hash }
@@ -257,13 +263,14 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
             }
         }
     }
-    val featured = remember(books, cloudProgress) { inProgressBooks(books, cloudProgress) }
+    val featured = remember(books, cloudProgress, owner, online) { inProgressBooks(books, cloudProgress, owner, online) }
     var section by rememberSaveable { mutableStateOf(ShelfSection.BOOKS) }
     var query by rememberSaveable { mutableStateOf("") }
     var downloads by rememberSaveable { mutableStateOf(false) }
     var order by rememberSaveable { mutableStateOf(BookOrder.ADDED) }
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
     var reading by remember { mutableStateOf<ReadingSelection?>(null) }
+    var openingBook by remember { mutableStateOf(false) }
     val grid = rememberLazyGridState()
     val savedList = rememberLazyListState()
     val rssList = rememberLazyListState()
@@ -320,7 +327,11 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
         EpubReader(host, model, user, active) { reading = null }
         return
     }
-    books.firstOrNull { it.display.key == selected }?.let { detail ->
+    val selectedBook = selected?.let { id ->
+        books.firstOrNull { it.display.key == id || it.bookId == id }
+            ?: featured.firstOrNull { it.display.key == id }
+    }
+    selectedBook?.let { detail ->
         BackHandler { selected = null }
         BookDetail(detail.display, user.api, model, busy, { selected = null }) { reading = it }
         return
@@ -345,17 +356,33 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when (tab) {
                 LibraryTab.HOME -> ReaderHome(featured, user.api, model.store, books.size,
-                    books.count { it.display.local.isNotEmpty() }, busy,
+                    books.count { it.display.local.isNotEmpty() }, busy, openingBook,
                     loadActivity = user.api::readingDays, settings = { tab = LibraryTab.SETTINGS }, showShelf = showBooks) { book, primary ->
                     val cloud = book.cloud
-                    val shelf = book.display.remote
+                    val shelf = book.display.remote ?: cloud?.homeShelf(owner)
                     when {
                         !primary -> openBook(book.display)
                         book.reading != null -> reading = book.reading
-                        cloud?.uploadId != null && shelf != null -> model.versions(shelf) { versions ->
-                            val matching = versions.firstOrNull { it.id == cloud.uploadId && it.hash == cloud.hash }
-                            if (matching != null) reading = ReadingSelection(shelf, matching).copy(resume = cloud)
-                            else openBook(book.display)
+                        cloud?.uploadId != null && shelf != null && !openingBook -> {
+                            openingBook = true
+                            job.launch {
+                                try {
+                                    val matching = withContext(Dispatchers.IO) { user.api.readingVersion(cloud) }
+                                    if (tab == LibraryTab.HOME && selected == null && reading == null) {
+                                        if (matching != null) reading = ReadingSelection(shelf, matching).copy(resume = cloud)
+                                        else openBook(book.display)
+                                    }
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (failure: ApiFailure) {
+                                    model.rejectSession(user.api, failure)
+                                    if (tab == LibraryTab.HOME) model.notice.value = "暂时无法打开图书，请重试。"
+                                } catch (_: java.io.IOException) {
+                                    if (tab == LibraryTab.HOME) model.notice.value = "暂时无法打开图书，请重试。"
+                                } finally {
+                                    openingBook = false
+                                }
+                            }
                         }
                         else -> openBook(book.display)
                     }
