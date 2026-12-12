@@ -260,7 +260,7 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
         SeriesController(host.applicationContext, owner, user.api, job) { model.rejectSession(user.api, it) }
     }
     val audio = remember(series) {
-        SeriesAudio(host.applicationContext, series, job) { model.rejectSession(user.api, it) }
+        SeriesAudio(host.applicationContext, series, job)
     }
     val seriesState by series.state.collectAsStateWithLifecycle()
     val audioState by audio.state.collectAsStateWithLifecycle()
@@ -268,9 +268,10 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
     var chapterQuery by rememberSaveable { mutableStateOf("") }
 
     DisposableEffect(host, audio) {
+        audio.connect()
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_STOP -> audio.pause()
+                Lifecycle.Event.ON_STOP -> audio.checkpoint()
                 Lifecycle.Event.ON_START -> series.flushAll()
                 else -> Unit
             }
@@ -282,7 +283,7 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
         }
     }
     LaunchedEffect(tab) {
-        if (tab == LibraryTab.SERIES) series.start() else audio.pause()
+        if (tab == LibraryTab.SERIES) series.start()
     }
 
     LaunchedEffect(rssState.message) {

@@ -20,7 +20,7 @@ internal data class SeriesState(val items: List<SeriesSummary> = emptyList(), va
                                 val error: String? = null, val progress: Map<String, SeriesProgress> = emptyMap(),
                                 val syncError: String? = null)
 
-internal class SeriesController(context: Context, owner: String, reader: ReaderApi,
+internal class SeriesController(context: Context, val owner: String, reader: ReaderApi,
                                 private val scope: CoroutineScope, private val reject: (ApiFailure) -> Unit) {
     val api = SeriesApi(reader)
     private val preferences = context.getSharedPreferences("series-progress", Context.MODE_PRIVATE)
@@ -90,8 +90,8 @@ internal class SeriesController(context: Context, owner: String, reader: ReaderA
         update { it.copy(lesson = chapter, highlighted = chapter.id) }
     }
 
-    fun remember(chapter: SeriesChapter, kind: SeriesKind) {
-        val detail = mutable.value.detail ?: return
+    fun remember(chapter: SeriesChapter, kind: SeriesKind, source: SeriesDetail? = mutable.value.detail) {
+        val detail = source ?: return
         if (detail.chapters.none { it.id == chapter.id }) return
         preferences.edit().putString(ownerKey + "recent", "${detail.id}:${chapter.id}:${kind.wire}").apply()
         update { it.copy(resume = SeriesResume(detail.id, detail.title, chapter, kind)) }
@@ -111,7 +111,7 @@ internal class SeriesController(context: Context, owner: String, reader: ReaderA
 
     fun value(asset: SeriesAsset) = mutable.value.progress[asset.key] ?: asset.progress
 
-    fun save(asset: SeriesAsset, position: Double, complete: Boolean) {
+    fun save(asset: SeriesAsset, position: Double, complete: Boolean, syncScope: CoroutineScope = scope) {
         val slot = writes.getOrPut(asset.key) { Write(asset.progress) }
         if (slot.conflict) return
         val old = slot.pending ?: slot.known
@@ -120,7 +120,7 @@ internal class SeriesController(context: Context, owner: String, reader: ReaderA
         slot.pending = pending
         persist(asset, pending)
         publish(asset, pending)
-        flush(asset, slot)
+        flush(asset, slot, syncScope)
     }
 
     private val assets = mutableMapOf<String, SeriesAsset>()
@@ -158,10 +158,10 @@ internal class SeriesController(context: Context, owner: String, reader: ReaderA
         }
     }
 
-    private fun flush(asset: SeriesAsset, slot: Write) {
+    private fun flush(asset: SeriesAsset, slot: Write, syncScope: CoroutineScope = scope) {
         if (slot.running || slot.conflict || slot.pending == null) return
         slot.running = true
-        scope.launch {
+        syncScope.launch {
             try {
                 while (slot.pending != null) {
                     val pending = checkNotNull(slot.pending)

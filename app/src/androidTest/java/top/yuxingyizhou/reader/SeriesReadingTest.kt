@@ -39,6 +39,42 @@ class SeriesReadingTest {
     private val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
 
     @Test
+    fun keepsOnePlaybackSessionAcrossScreenOffAndContinuesToNextAudio() {
+        val server = SeriesFixture(firstDuration = 6)
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            activity.onActivity { host ->
+                host.setContent {
+                    val scope = rememberCoroutineScope()
+                    val controller = remember { SeriesController(host.applicationContext, UUID.randomUUID().toString(),
+                        server.api, scope) {} }
+                    val audio = remember { SeriesAudio(host.applicationContext, controller, scope) }
+                    val state by controller.state.collectAsStateWithLifecycle()
+                    val playback by audio.state.collectAsStateWithLifecycle()
+                    val scroll = rememberLazyListState()
+                    LaunchedEffect(Unit) { controller.start() }
+                    DisposableEffect(Unit) { onDispose { audio.close() } }
+                    MaterialTheme { SeriesBrowse(state, playback, controller, audio, scroll, "", {}, controller::directory) }
+                }
+            }
+            tap(By.text("测试专栏"))
+            tap(By.desc("播放 PDF 与音频"))
+            waitFor(By.desc("暂停音频"))
+            try {
+                device.sleep()
+                val deadline = android.os.SystemClock.elapsedRealtime() + 18_000
+                while (!server.ranges.any { it.startsWith("next:") } && android.os.SystemClock.elapsedRealtime() < deadline) {
+                    android.os.SystemClock.sleep(150)
+                }
+                assertTrue("The next audio must be fetched while the screen is off", server.ranges.any { it.startsWith("next:") })
+                assertTrue(server.position(server.first, "audio") >= 5.0)
+            } finally {
+                device.wakeUp()
+                device.pressMenu()
+            }
+        }
+    }
+
+    @Test
     fun searchesReadsAndResumesWithSeparateProgress() {
         val server = SeriesFixture()
         val owner = UUID.randomUUID().toString()
@@ -47,7 +83,7 @@ class SeriesReadingTest {
                 host.setContent {
                     val scope = rememberCoroutineScope()
                     val controller = remember { SeriesController(host.applicationContext, owner, server.api, scope) {} }
-                    val audio = remember { SeriesAudio(host.applicationContext, controller, scope) {} }
+                    val audio = remember { SeriesAudio(host.applicationContext, controller, scope) }
                     val state by controller.state.collectAsStateWithLifecycle()
                     val playback by audio.state.collectAsStateWithLifecycle()
                     val scroll = rememberLazyListState()
@@ -110,12 +146,13 @@ class SeriesReadingTest {
     }
 }
 
-private class SeriesFixture {
+private class SeriesFixture(firstDuration: Int = 60) {
     val first = "b".repeat(32)
     val second = "c".repeat(32)
     private val series = "a".repeat(32)
     private val pdf = samplePdf()
-    private val audio = sampleAudio()
+    private val audio = sampleAudio(firstDuration)
+    private val nextAudio = sampleAudio(60)
     private val progress = ConcurrentHashMap<String, JSONObject>()
     val ranges = ConcurrentLinkedQueue<String>()
 
@@ -127,12 +164,13 @@ private class SeriesFixture {
         val response = Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
         if (path.contains("/media/")) {
             val kind = path.substringAfterLast('/')
-            val content = if (kind == "pdf") pdf else audio
+            val isNext = path.contains(second)
+            val content = if (kind == "pdf") pdf else if (isNext) nextAudio else audio
             val range = checkNotNull(request.header("Range"))
             val limits = range.removePrefix("bytes=").split('-').map(String::toInt)
             val start = limits[0]
             val end = limits[1]
-            ranges.add("$kind:$range")
+            ranges.add(if (isNext) "next:$range" else "$kind:$range")
             return@addInterceptor response.code(206).message("Partial Content")
                 .header("Content-Range", "bytes $start-$end/${content.size}")
                 .body(content.copyOfRange(start, end + 1)
@@ -164,7 +202,7 @@ private class SeriesFixture {
     private fun chapter(id: String, number: Int, title: String) = JSONObject()
         .put("id", id).put("title", title).put("number", number)
         .put("pdf", if (id == first) asset(id, "pdf", pdf.size) else JSONObject.NULL)
-        .put("audio", asset(id, "audio", audio.size))
+        .put("audio", asset(id, "audio", if (id == first) audio.size else nextAudio.size))
 
     private fun asset(id: String, kind: String, length: Int) = JSONObject()
         .put("kind", kind).put("url", "/api/series/chapters/$id/media/$kind").put("bytes", length)
@@ -196,9 +234,9 @@ private class SeriesFixture {
         })
     }
 
-    private fun sampleAudio(): ByteArray {
+    private fun sampleAudio(seconds: Int): ByteArray {
         val rate = 8000
-        val length = rate * 2 * 60
+        val length = rate * 2 * seconds
         return ByteBuffer.allocate(44 + length).order(ByteOrder.LITTLE_ENDIAN).apply {
             put("RIFF".toByteArray()); putInt(36 + length); put("WAVEfmt ".toByteArray()); putInt(16)
             putShort(1); putShort(1); putInt(rate); putInt(rate * 2); putShort(2); putShort(16)

@@ -73,6 +73,7 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         if (busy.value) return
         perform {
             // Lock the account before performing any network work.
+            SeriesPlaybackService.revoke(old.account.id)
             withContext(Dispatchers.IO) { store.vault.clear() }
             expiration?.cancel()
             active.value = null
@@ -173,6 +174,7 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
     }
 
     private suspend fun lock() {
+        active.value?.let { SeriesPlaybackService.revoke(it.account.id) }
         active.value = null
         withContext(Dispatchers.IO) { store.vault.clear() }
         notice.value = "会话已结束，请重新登录"

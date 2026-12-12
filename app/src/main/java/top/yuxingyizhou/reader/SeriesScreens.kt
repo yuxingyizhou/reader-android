@@ -241,21 +241,29 @@ private fun SeriesAudioBar(chapter: SeriesChapter, playback: SeriesAudioState, s
         (controller.value(it).position * 1000).toLong()
     } ?: 0L
     val duration = if (isCurrent) playback.duration else 0L
-    val remaining = if (duration > 0) "−${seriesTimestamp((duration - position).coerceAtLeast(0) / 1000.0)}"
+    var preview by remember(chapter.id) { mutableStateOf<Float?>(null) }
+    val remaining = if (preview != null) seriesTimestamp(checkNotNull(preview) * duration / 1000.0)
+        else if (duration > 0) "−${seriesTimestamp((duration - position).coerceAtLeast(0) / 1000.0)}"
         else seriesTimestamp(position / 1000.0)
     val label = if (isCurrent && playback.playing) "暂停音频" else "播放音频"
     Surface(color = MaterialTheme.colorScheme.surfaceVariant) {
-        Column {
-            LinearProgressIndicator({ if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f },
-                Modifier.fillMaxWidth().height(2.dp))
-            Row(Modifier.fillMaxWidth().heightIn(min = 58.dp).padding(end = 14.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                IconButton({ audio.toggle(chapter) }) { AudioIcon(isCurrent && playback.playing, label) }
-                Row(Modifier.weight(1f).clickable { expanded = true }.heightIn(min = 56.dp),
+        Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(end = 14.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            IconButton({ audio.toggle(chapter) }) { AudioIcon(isCurrent && playback.playing, label) }
+            Column(Modifier.weight(1f)) {
+                Row(Modifier.fillMaxWidth().clickable { expanded = true }.heightIn(min = if (duration > 0) 24.dp else 56.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(if (isCurrent) playback.error ?: chapter.title else chapter.title, Modifier.weight(1f),
                         maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
                     Text(if (isCurrent && playback.loading) "缓冲中" else remaining, style = MaterialTheme.typography.labelMedium)
+                }
+                if (duration > 0) {
+                    Slider(value = preview ?: (position.toFloat() / duration).coerceIn(0f, 1f), enabled = playback.seekable,
+                        modifier = Modifier.fillMaxWidth().height(32.dp).semantics { contentDescription = "音频进度" },
+                        onValueChange = { preview = it }, onValueChangeFinished = {
+                            preview?.let { audio.seek((it * duration).toLong()) }
+                            preview = null
+                        })
                 }
             }
         }
@@ -272,16 +280,19 @@ private fun SeriesAudioBar(chapter: SeriesChapter, playback: SeriesAudioState, s
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(chapter.title, style = MaterialTheme.typography.titleLarge)
                 if (duration > 0) {
-                    Slider(value = slider ?: (position.toFloat() / duration).coerceIn(0f, 1f),
+                    Slider(value = slider ?: (position.toFloat() / duration).coerceIn(0f, 1f), enabled = playback.seekable,
+                        modifier = Modifier.semantics { contentDescription = "音频进度" },
                         onValueChange = { slider = it },
                         onValueChangeFinished = { slider?.let { audio.seek((it * duration).toLong()) }; slider = null })
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text(seriesTimestamp(position / 1000.0))
+                        Text(seriesTimestamp(slider?.let { it * duration / 1000.0 } ?: (position / 1000.0)))
                         Text(seriesTimestamp(duration / 1000.0))
                     }
+                    if (!playback.seekable && !playback.loading && playback.error == null)
+                        Text("此音频不支持拖动定位", style = MaterialTheme.typography.bodySmall)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    TextButton({ audio.seek(position - 15_000) }, enabled = duration > 0) { Text("快退 15 秒") }
+                    TextButton({ audio.seek(position - 15_000) }, enabled = playback.seekable) { Text("快退 15 秒") }
                     Button({ audio.toggle(chapter) }) { Text(if (isCurrent && playback.playing) "暂停" else "播放") }
                     if (next != null) TextButton({
                         if (state.lesson != null) controller.open(next)
