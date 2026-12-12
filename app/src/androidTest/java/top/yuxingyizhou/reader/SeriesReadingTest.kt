@@ -18,6 +18,7 @@ import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.Until
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -33,10 +34,132 @@ import java.nio.ByteOrder
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 
 @RunWith(AndroidJUnit4::class)
 class SeriesReadingTest {
     private val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
+
+    @Test
+    fun directClientKeepsCredentialOnTheOriginalHostAndDownloadsACompleteVersion() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val source = SeriesSource("https://list.example.test/dav/part.pdf".toHttpUrl(), "\"v1\"")
+        val bytes = byteArrayOf(1, 2, 3, 4, 5)
+        var redirect = true
+        var requests = 0
+        val direct = SeriesDirect(context, UUID.randomUUID().toString(), OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            requests++
+            if (request.url.host == "storage.example.test") {
+                assertNull(request.header("Authorization"))
+                assertNull(request.header("Cookie"))
+                assertEquals("bytes=0-2", request.header("Range"))
+                return@addInterceptor Response.Builder().request(request).protocol(Protocol.HTTP_1_1).message("Partial")
+                    .code(206).header("Content-Range", "bytes 0-2/5").header("ETag", "\"v1\"")
+                    .body(bytes.copyOfRange(0, 3).toResponseBody()).build()
+            }
+            assertEquals(source.url, request.url)
+            assertNull(request.header("Cookie"))
+            assertEquals("Basic dGVzdDpwdw==", request.header("Authorization"))
+            assertEquals("\"v1\"", request.header("If-Match"))
+            val response = Response.Builder().request(request).protocol(Protocol.HTTP_1_1).message("Fixture")
+            if (redirect) {
+                assertEquals("bytes=0-2", request.header("Range"))
+                response.code(302).header("Location", "https://storage.example.test/file").body("".toResponseBody()).build()
+            } else {
+                assertNull(request.header("Range"))
+                response.code(200).header("ETag", "\"v1\"").body(bytes.toResponseBody()).build()
+            }
+        })
+        direct.saveCredential(source, "test", "pw")
+        val redirected = runCatching { direct.check(direct.call(source, "bytes=0-2").execute(), source) }.exceptionOrNull()
+        assertEquals("SERIES_DIRECT_REDIRECT", (redirected as? ApiFailure)?.code)
+        assertEquals(1, requests)
+        val approved = source.copy(redirectOrigins = setOf("https://storage.example.test"))
+        direct.check(direct.call(approved, "bytes=0-2").execute(), approved).use {
+            assertEquals(206, it.code)
+            assertArrayEquals(bytes.copyOfRange(0, 3), checkNotNull(it.body).bytes())
+        }
+        assertEquals(3, requests)
+        redirect = false
+        val asset = SeriesAsset("a".repeat(32), SeriesKind.PDF, bytes.size.toLong(), true, SeriesProgress(0.0, false, 0), source)
+        direct.download(asset)
+        val downloaded = checkNotNull(direct.file(asset))
+        try {
+            assertArrayEquals(bytes, downloaded.readBytes())
+            assertNull(direct.file(asset.copy(direct = source.copy(stamp = "\"v2\""))))
+        } finally {
+            downloaded.delete()
+        }
+    }
+
+    @Test
+    fun staleOfflinePositionSurvivesTheSameAccountReopening() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val server = SeriesFixture()
+        val owner = UUID.randomUUID().toString()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        try {
+            suspend fun open(): SeriesController {
+                val controller = SeriesController(context, owner, server.api, scope) {}
+                withContext(Dispatchers.Main) { controller.directory(server.series) }
+                withTimeout(5000) { controller.state.first { it.detail != null } }
+                return controller
+            }
+            val first = open()
+            val pdf = checkNotNull(first.state.value.detail?.chapters?.first()?.pdf)
+            server.updatePdfFromWeb(0.71)
+            withContext(Dispatchers.Main) { first.save(pdf, 1.0, false, pageOffset = 0.29) }
+            withTimeout(5000) { first.state.first { it.syncError != null } }
+            val reopened = open()
+            assertEquals(0.29, checkNotNull(reopened.value(pdf).pageOffset), 0.001)
+            assertEquals(0.71, server.pageOffset(), 0.001)
+            val conflict = checkNotNull(reopened.state.value.conflicts[pdf.key])
+            assertEquals(0.71, checkNotNull(conflict.cloud?.pageOffset), 0.001)
+            withContext(Dispatchers.Main) { reopened.resolveConflict(pdf, keepLocal = true) }
+            withTimeout(5000) { reopened.state.first { it.progress[pdf.key]?.revision == 2L } }
+            assertEquals(0.29, server.pageOffset(), 0.001)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun explicitlyProvisionedOpenListDoesNotFallBackToReaderProxy() {
+        val server = SeriesFixture(direct = true)
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            activity.onActivity { host ->
+                host.setContent {
+                    val scope = rememberCoroutineScope()
+                    val controller = remember { SeriesController(host.applicationContext, UUID.randomUUID().toString(),
+                        server.api, scope) {} }
+                    val audio = remember { SeriesAudio(host.applicationContext, controller, scope) }
+                    val state by controller.state.collectAsStateWithLifecycle()
+                    val playback by audio.state.collectAsStateWithLifecycle()
+                    val scroll = rememberLazyListState()
+                    LaunchedEffect(Unit) { controller.start() }
+                    DisposableEffect(Unit) { onDispose { audio.close() } }
+                    MaterialTheme {
+                        val chapter = state.lesson
+                        if (chapter == null) SeriesBrowse(state, playback, controller, audio, scroll,
+                            "", {}, controller::directory)
+                        else SeriesLesson(chapter, state, playback, controller, audio)
+                    }
+                }
+            }
+            tap(By.text("测试专栏"))
+            tap(By.text("PDF 与音频"))
+            waitFor(By.text("设置 OpenList 只读账号"))
+            assertFalse(server.ranges.any { it.startsWith("pdf:") })
+        }
+    }
 
     @Test
     fun scrollsAndResumesAOnePagePoster() {
@@ -81,6 +204,16 @@ class SeriesReadingTest {
             assertNotNull(location)
             val percent = location.text.removePrefix("本页 ").removeSuffix("%").toInt()
             assertEquals(saved, percent / 100.0, 0.03)
+            try {
+                device.setOrientationLeft()
+                android.os.SystemClock.sleep(800)
+                val rotated = device.wait(Until.findObject(By.textStartsWith("本页 ")), 8_000)
+                assertNotNull(rotated)
+                assertEquals(saved, rotated.text.removePrefix("本页 ").removeSuffix("%").toInt() / 100.0, 0.04)
+            } finally {
+                device.setOrientationNatural()
+                device.unfreezeRotation()
+            }
         }
     }
 
@@ -159,6 +292,8 @@ class SeriesReadingTest {
             waitFor(By.desc("讲义第 2 页"))
             assertTrue(device.hasObject(By.desc("暂停音频")))
             tap(By.desc("暂停音频"))
+            seekToFraction(0.70, server)
+            seekToFraction(0.30, server)
             tap(By.text("标记读完"))
             waitFor(By.desc("讲义已读完"))
             tap(By.desc("返回"))
@@ -185,6 +320,19 @@ class SeriesReadingTest {
         assertTrue("Missing $selector", device.wait(Until.hasObject(selector), 20_000))
     }
 
+    private fun seekToFraction(fraction: Double, server: SeriesFixture) {
+        val slider = device.wait(Until.findObject(By.desc("音频进度")), 15_000)
+        requireNotNull(slider)
+        val bounds = slider.visibleBounds
+        val x = bounds.left + (bounds.width() * fraction).toInt()
+        device.click(x, bounds.centerY())
+        val desired = 60 * fraction
+        val deadline = android.os.SystemClock.elapsedRealtime() + 7_000
+        while (kotlin.math.abs(server.position(server.first, "audio") - desired) > 2 &&
+            android.os.SystemClock.elapsedRealtime() < deadline) android.os.SystemClock.sleep(100)
+        assertEquals(desired, server.position(server.first, "audio"), 2.0)
+    }
+
     private fun tap(selector: BySelector) {
         val element = device.wait(Until.findObject(selector), 20_000)
         assertNotNull("Missing $selector", element)
@@ -192,10 +340,10 @@ class SeriesReadingTest {
     }
 }
 
-private class SeriesFixture(firstDuration: Int = 60, private val longPage: Boolean = false) {
+private class SeriesFixture(firstDuration: Int = 60, private val longPage: Boolean = false, private val direct: Boolean = false) {
     val first = "b".repeat(32)
     val second = "c".repeat(32)
-    private val series = "a".repeat(32)
+    val series = "a".repeat(32)
     private val pdf = samplePdf()
     private val audio = sampleAudio(firstDuration)
     private val nextAudio = sampleAudio(60)
@@ -204,6 +352,10 @@ private class SeriesFixture(firstDuration: Int = 60, private val longPage: Boole
 
     fun position(id: String, kind: String) = progress["$id/$kind"]?.getDouble("position") ?: 0.0
     fun pageOffset() = progress["$first/pdf"]?.optDouble("pageOffset", 0.0) ?: 0.0
+    fun updatePdfFromWeb(offset: Double) {
+        progress["$first/pdf"] = JSONObject().put("position", 1).put("pageOffset", offset)
+            .put("complete", false).put("revision", 1)
+    }
 
     val api = ReaderApi(transport = OkHttpClient.Builder().addInterceptor { chain ->
         val request = chain.request()
@@ -238,7 +390,8 @@ private class SeriesFixture(firstDuration: Int = 60, private val longPage: Boole
                 val kind = input.getString("kind")
                 val previous = current(id, kind)
                 val revision = input.getLong("revision")
-                assertEquals(previous.getLong("revision"), revision)
+                if (previous.getLong("revision") != revision) return@addInterceptor response.code(409)
+                    .body("""{"error":{"code":"REVISION_CONFLICT"}}""".toResponseBody("application/json".toMediaType())).build()
                 JSONObject().put("position", input.getDouble("position")).put("complete", input.getBoolean("complete"))
                     .put("pageOffset", input.opt("pageOffset"))
                     .put("revision", revision + 1).also { progress["$id/$kind"] = it }
@@ -254,7 +407,10 @@ private class SeriesFixture(firstDuration: Int = 60, private val longPage: Boole
 
     private fun asset(id: String, kind: String, length: Int) = JSONObject()
         .put("kind", kind).put("url", "/api/series/chapters/$id/media/$kind").put("bytes", length)
-        .put("available", true).put("progress", current(id, kind))
+        .put("available", true).put("progress", current(id, kind)).apply {
+            if (direct) put("direct", JSONObject().put("url", "https://list.example.test/dav/lesson/$id/$kind")
+                .put("stamp", "\"v1\""))
+        }
 
     private fun current(id: String, kind: String): JSONObject = progress["$id/$kind"] ?:
         JSONObject().put("position", if (id == first && kind == "audio") 2 else 0)

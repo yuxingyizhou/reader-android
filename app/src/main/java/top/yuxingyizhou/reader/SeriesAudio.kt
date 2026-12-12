@@ -53,6 +53,7 @@ internal class SeriesAudio(private val context: Context, private val controller:
     fun toggle(chapter: SeriesChapter) = command { it.play(controller, chapter, toggle = true) }
     fun checkpoint() { service?.checkpoint() }
     fun seek(position: Long) { service?.seek(position) }
+    fun adoptCloud(asset: SeriesAsset) { service?.adoptCloud(asset) }
     fun speed(value: Float) = command { it.speed(value) }
 
     fun close() {

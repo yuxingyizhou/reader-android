@@ -131,8 +131,8 @@ private fun pdfTiles(pages: List<PdfPageSize>, viewport: Int, zoom: Float, crops
         }
     }
 
-private class SeriesPdfDocument(private val renderer: PdfRenderer, private val thread: HandlerThread,
-                                private val callback: PdfRange) : Closeable {
+private class SeriesPdfDocument(private val renderer: PdfRenderer, private val thread: HandlerThread? = null,
+                                private val callback: PdfRange? = null) : Closeable {
     @Synchronized
     fun pageSizes() = (0 until renderer.pageCount).map { index ->
         renderer.openPage(index).use { PdfPageSize(it.width, it.height) }
@@ -160,7 +160,7 @@ private class SeriesPdfDocument(private val renderer: PdfRenderer, private val t
                 bitmap
             }
         } catch (error: Exception) {
-            throw callback.failure ?: error
+            throw callback?.failure ?: error
         }
     }
 
@@ -194,15 +194,22 @@ private class SeriesPdfDocument(private val renderer: PdfRenderer, private val t
         }
     }
 
-    fun cancel() = callback.cancel()
+    fun cancel() { callback?.cancel() }
 
     @Synchronized
     override fun close() {
-        try { renderer.close() } finally { thread.quitSafely() }
+        try { renderer.close() } finally { thread?.quitSafely() }
     }
 
     companion object {
         fun open(context: Context, api: SeriesApi, asset: SeriesAsset): SeriesPdfDocument {
+            api.direct.file(asset)?.let { local ->
+                val fd = ParcelFileDescriptor.open(local, ParcelFileDescriptor.MODE_READ_ONLY)
+                try { return SeriesPdfDocument(PdfRenderer(fd)) } catch (error: Exception) {
+                    fd.close()
+                    throw error
+                }
+            }
             val callback = PdfRange(api, asset)
             val thread = HandlerThread("reader-series-pdf").apply { start() }
             var descriptor: ParcelFileDescriptor? = null
@@ -304,7 +311,10 @@ internal fun SeriesPdf(chapter: SeriesChapter, asset: SeriesAsset, progress: Ser
             }
         }
     }
-    val onClose by rememberUpdatedState { if (activeTiles != null) save(currentAnchor()) }
+    val onClose by rememberUpdatedState {
+        val reset = controller.consumePdfReset(asset)
+        if (!reset && activeTiles != null) save(currentAnchor())
+    }
     DisposableEffect(asset.key) { onDispose { onClose() } }
 
     fun changePage(delta: Int) {

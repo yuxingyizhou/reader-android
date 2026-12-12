@@ -24,8 +24,13 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 internal fun SeriesIcon() {
@@ -58,7 +63,13 @@ internal fun SeriesBrowse(state: SeriesState, audioState: SeriesAudioState, cont
                           audio: SeriesAudio, list: LazyListState, query: String, onQuery: (String) -> Unit,
                           open: (String, String?, SeriesKind?) -> Unit) {
     Column(Modifier.fillMaxSize()) {
-        SeriesHeading(state.detail?.title ?: "专栏", if (state.inDirectory) controller::home else null)
+        SeriesHeading(state.detail?.title ?: "专栏", if (state.inDirectory) ({ controller.home() }) else null) {
+            if (!state.inDirectory) TextButton({ controller.home(force = true) }, enabled = !state.loading) { Text("刷新") }
+        }
+        if (!state.inDirectory) state.indexMessage?.let {
+            Text(it, Modifier.padding(start = 20.dp, end = 20.dp, bottom = 8.dp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+        }
         val problem = state.error
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when {
@@ -182,6 +193,12 @@ internal fun SeriesLesson(chapter: SeriesChapter, state: SeriesState, audioState
     }
     BackHandler(onBack = returnToDirectory)
     val pdf = chapter.pdf?.takeIf { it.available }
+    val sources = chapter.available.filter { it.direct != null }
+    var mediaRevision by remember(chapter.id) { mutableIntStateOf(0) }
+    val pdfLoginRequired = remember(pdf, mediaRevision) {
+        val direct = pdf?.direct ?: return@remember false
+        controller.api.direct.file(pdf) == null && !controller.api.direct.hasCredential(direct)
+    }
     Column(Modifier.fillMaxSize()) {
         SeriesHeading(chapter.title, returnToDirectory) {
             if (pdf != null) {
@@ -193,8 +210,14 @@ internal fun SeriesLesson(chapter: SeriesChapter, state: SeriesState, audioState
         }
         val audioChapter = chapter.takeIf { it.audio?.available == true }
         val player = audioState.chapter?.takeIf { audioState.playing } ?: audioChapter
-        if (pdf != null) {
-            SeriesPdf(chapter, pdf, state.progress[pdf.key] ?: pdf.progress, controller, Modifier.weight(1f))
+        if (pdf != null && !pdfLoginRequired) {
+            key(mediaRevision) {
+                SeriesPdf(chapter, pdf, state.progress[pdf.key] ?: pdf.progress, controller, Modifier.weight(1f))
+            }
+        } else if (pdfLoginRequired) {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Text("打开讲义前，请连接本机的 OpenList 只读账号", Modifier.padding(20.dp))
+            }
         } else {
             val time = if (audioState.chapter?.id == chapter.id) audioState.position / 1000.0
                 else chapter.audio?.let(controller::value)?.position ?: 0.0
@@ -208,13 +231,117 @@ internal fun SeriesLesson(chapter: SeriesChapter, state: SeriesState, audioState
                 if (player?.id != chapter.id) Button({ audio.play(chapter) }, Modifier.padding(top = 18.dp)) { Text("播放本讲") }
             }
         }
-        state.syncError?.let { error ->
+        val activeConflicts = (chapter.available + listOfNotNull(audioState.chapter?.audio)).distinctBy { it.key }
+            .mapNotNull { asset -> state.conflicts[asset.key]?.let { asset to it } }
+        for ((asset, conflict) in activeConflicts) {
+            val format: (SeriesProgress) -> String = if (asset.kind == SeriesKind.PDF) { progress ->
+                if (progress.position < 1) "未开始" else "第 ${progress.position.toInt()} 页 · ${((progress.pageOffset ?: 0.0) * 100).toInt()}%"
+            } else { progress -> seriesTimestamp(progress.position) }
+            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+                Text(if (conflict.fileChanged) "原文件已替换，本机位置属于旧版本"
+                    else "本机 ${format(conflict.local)} · 云端 ${conflict.cloud?.let(format) ?: "待获取"}",
+                    style = MaterialTheme.typography.bodySmall)
+                Row {
+                    if (!conflict.fileChanged && conflict.cloud != null) TextButton({
+                        controller.resolveConflict(asset, keepLocal = true)
+                    }) { Text("使用本机位置") }
+                    if (conflict.cloud != null) TextButton({
+                        if (controller.resolveConflict(asset, keepLocal = false) != null) {
+                            if (asset.kind == SeriesKind.PDF) mediaRevision++ else audio.adoptCloud(asset)
+                        }
+                    }) { Text("使用云端位置") }
+                    else TextButton(controller::retrySync) { Text("重试同步") }
+                }
+            }
+        }
+        state.syncError?.takeIf { activeConflicts.isEmpty() }?.let { error ->
             Row(Modifier.fillMaxWidth().padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(error, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                 TextButton(controller::retrySync) { Text("重试同步") }
             }
         }
+        if (sources.isNotEmpty()) SeriesDirectActions(sources, controller, mediaRevision) { mediaRevision++ }
         if (player != null) SeriesAudioBar(player, audioState, state, controller, audio, audioChapter)
+    }
+}
+
+@Composable
+private fun SeriesDirectActions(assets: List<SeriesAsset>, controller: SeriesController,
+                                revision: Int, changed: () -> Unit) {
+    val client = controller.api.direct
+    val source = checkNotNull(assets.first().direct)
+    val scope = rememberCoroutineScope()
+    var settings by remember { mutableStateOf(false) }
+    var running by remember { mutableStateOf(false) }
+    var notice by remember { mutableStateOf<String?>(null) }
+    val ready = remember(revision, source) { client.hasCredential(source) }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton({ settings = true }, enabled = !running) {
+                Text(if (ready) "OpenList 账号" else "设置 OpenList 只读账号")
+            }
+            for (asset in assets) {
+                val downloaded = remember(asset, revision) { client.file(asset) != null }
+                val label = if (asset.kind == SeriesKind.PDF) "讲义" else "音频"
+                if (downloaded) Text("$label 已下载", style = MaterialTheme.typography.labelMedium)
+                else if (ready) TextButton({
+                    running = true
+                    notice = null
+                    scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) { client.download(asset) }
+                            changed()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            notice = controller.mediaError(failure, "下载失败，请检查 OpenList 连接或本机空间")
+                        } finally {
+                            running = false
+                        }
+                    }
+                }, enabled = !running, contentPadding = PaddingValues(6.dp)) {
+                    Text(if (running) "下载中" else "下载$label")
+                }
+            }
+        }
+        notice?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+    }
+    if (settings) {
+        var username by remember { mutableStateOf("") }
+        var password by remember { mutableStateOf("") }
+        var error by remember { mutableStateOf<String?>(null) }
+        AlertDialog(onDismissRequest = { if (!running) settings = false },
+            title = { Text("OpenList 只读账号") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(source.origin, style = MaterialTheme.typography.labelMedium)
+                    OutlinedTextField(username, { username = it }, label = { Text("用户名") }, singleLine = true)
+                    OutlinedTextField(password, { password = it }, label = { Text("密码") }, singleLine = true,
+                        visualTransformation = PasswordVisualTransformation())
+                    error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                }
+            },
+            dismissButton = { TextButton({ settings = false }, enabled = !running) { Text("取消") } },
+            confirmButton = {
+                TextButton({
+                    running = true
+                    scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) { client.saveCredential(source, username.trim(), password) }
+                            settings = false
+                            changed()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            error = "账号无法保存，请检查输入"
+                        } finally {
+                            running = false
+                        }
+                    }
+                }, enabled = !running && username.isNotBlank() && ':' !in username && password.isNotBlank()) {
+                    Text("保存")
+                }
+            })
     }
 }
 

@@ -13,16 +13,18 @@ import org.json.JSONObject
 
 internal data class SeriesResume(val series: String, val seriesTitle: String, val chapter: SeriesChapter,
                                  val kind: SeriesKind)
+internal data class SeriesConflict(val local: SeriesProgress, val cloud: SeriesProgress?, val fileChanged: Boolean)
 internal data class SeriesState(val items: List<SeriesSummary> = emptyList(), val detail: SeriesDetail? = null,
                                 val inDirectory: Boolean = false,
                                 val lesson: SeriesChapter? = null, val highlighted: String? = null,
                                 val resume: SeriesResume? = null, val loading: Boolean = true,
+                                val indexMessage: String? = null,
                                 val error: String? = null, val progress: Map<String, SeriesProgress> = emptyMap(),
-                                val syncError: String? = null)
+                                val syncError: String? = null, val conflicts: Map<String, SeriesConflict> = emptyMap())
 
 internal class SeriesController(context: Context, val owner: String, reader: ReaderApi,
                                 private val scope: CoroutineScope, private val reject: (ApiFailure) -> Unit) {
-    val api = SeriesApi(reader)
+    val api = SeriesApi(context, owner, reader)
     private val preferences = context.getSharedPreferences("series-progress", Context.MODE_PRIVATE)
     private val ownerKey = "$owner:"
     private val mutable = MutableStateFlow(SeriesState())
@@ -31,8 +33,11 @@ internal class SeriesController(context: Context, val owner: String, reader: Rea
     private var started = false
     private var directoryId: String? = null
     private data class Write(var known: SeriesProgress, var pending: SeriesProgress? = null,
-                             var running: Boolean = false, var conflict: Boolean = false)
+                             var running: Boolean = false, var conflict: Boolean = false,
+                             var fileChanged: Boolean = false)
     private val writes = mutableMapOf<String, Write>()
+    private val resetPdf = mutableSetOf<String>()
+    fun consumePdfReset(asset: SeriesAsset) = resetPdf.remove(asset.key)
 
     private inline fun update(block: (SeriesState) -> SeriesState) { mutable.value = block(mutable.value) }
 
@@ -42,12 +47,13 @@ internal class SeriesController(context: Context, val owner: String, reader: Rea
         home()
     }
 
-    fun home() {
+    fun home(force: Boolean = false) {
         directoryId = null
         update { it.copy(detail = null, inDirectory = false, lesson = null, highlighted = null, loading = true, error = null) }
         runLoad("无法加载专栏，请重试") {
-            val items = withContext(Dispatchers.IO) { api.list() }
-            update { it.copy(items = items, loading = false, resume = it.resume?.takeIf { recent ->
+            val index = withContext(Dispatchers.IO) { api.list(force = force) }
+            val items = index.items
+            update { it.copy(items = items, loading = false, indexMessage = index.message, resume = it.resume?.takeIf { recent ->
                 items.any { item -> item.id == recent.series }
             }) }
             val pointer = preferences.getString(ownerKey + "recent", null)?.split(':') ?: return@runLoad
@@ -114,18 +120,23 @@ internal class SeriesController(context: Context, val owner: String, reader: Rea
     fun save(asset: SeriesAsset, position: Double, complete: Boolean, pageOffset: Double? = null,
              syncScope: CoroutineScope = scope) {
         val slot = writes.getOrPut(asset.key) { Write(asset.progress) }
-        if (slot.conflict) return
+        if (slot.fileChanged || (assets[asset.key]?.fileVersion ?: asset.fileVersion) != asset.fileVersion) return
         val old = slot.pending ?: slot.known
         val offset = pageOffset ?: old.pageOffset?.takeIf { old.position == position }
         if (old.position == position && old.complete == complete && old.pageOffset == offset) return
-        val pending = SeriesProgress(position, complete, slot.known.revision, offset)
+        val pending = SeriesProgress(position, complete, if (slot.conflict) old.revision else slot.known.revision, offset)
         slot.pending = pending
         persist(asset, pending)
         publish(asset, pending)
+        if (slot.conflict) {
+            val conflict = mutable.value.conflicts[asset.key]
+            showConflict(asset, pending, conflict?.cloud, false)
+        }
         flush(asset, slot, syncScope)
     }
 
     private val assets = mutableMapOf<String, SeriesAsset>()
+    private val catalogs = mutableMapOf<String, String>()
     fun flushAll() { assets.values.forEach { asset -> writes[asset.key]?.let { flush(asset, it) } } }
 
     fun retrySync() {
@@ -146,23 +157,59 @@ internal class SeriesController(context: Context, val owner: String, reader: Rea
         }
     }
 
+    fun resolveConflict(asset: SeriesAsset, keepLocal: Boolean): SeriesProgress? {
+        val latest = assets[asset.key] ?: return null
+        val slot = writes[asset.key] ?: return null
+        val choice = mutable.value.conflicts[asset.key] ?: return null
+        val cloud = choice.cloud ?: return null
+        if (keepLocal && choice.fileChanged) return null
+        slot.conflict = false
+        slot.fileChanged = false
+        slot.known = cloud
+        slot.pending = if (keepLocal) choice.local.copy(revision = cloud.revision) else null
+        update { it.copy(conflicts = it.conflicts - asset.key, syncError = null) }
+        val pending = slot.pending
+        if (pending == null) preferences.edit().remove(ownerKey + "pending:${asset.key}").apply()
+        else persist(latest, pending)
+        if (!keepLocal) {
+            if (asset.kind == SeriesKind.PDF) resetPdf.add(asset.key)
+            update { current -> current.copy(lesson = current.lesson?.let { lesson ->
+                if (lesson.id != asset.chapter) lesson
+                else if (asset.kind == SeriesKind.PDF) lesson.copy(pdf = latest) else lesson.copy(audio = latest)
+            }) }
+        }
+        publish(latest, pending ?: cloud)
+        flush(latest, slot)
+        return pending ?: cloud
+    }
+
     private fun mergeProgress(detail: SeriesDetail) {
         detail.chapters.flatMap(SeriesChapter::available).forEach { item ->
             assets[item.key] = item
+            catalogs[item.key] = detail.id
             val slot = writes[item.key]
-            if (slot == null || !slot.running && (slot.pending == null || item.progress.revision > slot.known.revision)) {
+            if (slot == null || !slot.running && (slot.conflict || slot.pending == null || item.progress.revision > slot.known.revision)) {
                 val known = withLocalAnchor(item)
                 val pending = savedPending(item)
-                writes[item.key] = Write(known, pending)
-                if (pending == null) preferences.edit().remove(ownerKey + "pending:${item.key}").apply()
-                publish(item, pending ?: known)
-                if (pending != null) writes[item.key]?.let { flush(item, it) }
+                val fileChanged = pending != null && pendingFileChanged(item)
+                val conflict = pending != null && (fileChanged || pending.revision != known.revision || slot?.conflict == true)
+                val merged = Write(known, pending, conflict = conflict, fileChanged = fileChanged)
+                writes[item.key] = merged
+                publish(item, if (fileChanged) known else pending ?: known)
+                if (conflict) {
+                    val cloud = known.takeIf { fileChanged || pending.revision != known.revision }
+                    showConflict(item, pending, cloud, fileChanged)
+                } else if (pending != null) flush(item, merged)
             }
         }
     }
 
+    private fun showConflict(asset: SeriesAsset, local: SeriesProgress, cloud: SeriesProgress?, fileChanged: Boolean) {
+        update { it.copy(conflicts = it.conflicts + (asset.key to SeriesConflict(local, cloud, fileChanged))) }
+    }
+
     private fun flush(asset: SeriesAsset, slot: Write, syncScope: CoroutineScope = scope) {
-        if (slot.running || slot.conflict || slot.pending == null) return
+        if (slot.running || slot.conflict || slot.pending == null || syncScope.coroutineContext[Job]?.isActive == false) return
         slot.running = true
         syncScope.launch {
             try {
@@ -191,8 +238,18 @@ internal class SeriesController(context: Context, val owner: String, reader: Rea
                 if (failure is ApiFailure) reject(failure)
                 if (failure is ApiFailure && failure.code == "REVISION_CONFLICT") {
                     slot.conflict = true
-                    slot.pending = null
-                    preferences.edit().remove(ownerKey + "pending:${asset.key}").apply()
+                    slot.pending?.let { showConflict(asset, it, null, false) }
+                    val catalog = catalogs[asset.key]
+                    if (catalog != null) syncScope.launch {
+                        try {
+                            val detail = withContext(Dispatchers.IO) { api.detail(catalog) }
+                            mergeProgress(detail)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            if (failure is ApiFailure) reject(failure)
+                        }
+                    }
                 }
                 update { it.copy(syncError = seriesProblem(failure, "进度已暂存，联网后可重试同步")) }
             } finally {
@@ -207,16 +264,22 @@ internal class SeriesController(context: Context, val owner: String, reader: Rea
 
     private fun persist(asset: SeriesAsset, value: SeriesProgress) {
         val data = JSONObject().put("position", value.position).put("complete", value.complete)
-            .put("revision", value.revision).put("pageOffset", value.pageOffset)
+            .put("revision", value.revision).put("pageOffset", value.pageOffset).put("fileVersion", asset.fileVersion)
         preferences.edit().putString(ownerKey + "pending:${asset.key}", data.toString()).apply()
     }
 
     private fun savedPending(asset: SeriesAsset): SeriesProgress? = runCatching {
         val data = JSONObject(preferences.getString(ownerKey + "pending:${asset.key}", null) ?: return null)
-        if (data.getLong("revision") != asset.progress.revision) return null
         SeriesProgress(data.getDouble("position"), data.getBoolean("complete"), data.getLong("revision"),
             data.optDouble("pageOffset", Double.NaN).takeIf { it in 0.0..1.0 })
     }.getOrNull()
+
+    private fun pendingFileChanged(asset: SeriesAsset): Boolean {
+        if (asset.fileVersion == 0L) return false
+        val raw = preferences.getString(ownerKey + "pending:${asset.key}", null) ?: return false
+        val version = JSONObject(raw).optLong("fileVersion")
+        return version != 0L && version != asset.fileVersion
+    }
 
     private fun withLocalAnchor(asset: SeriesAsset): SeriesProgress {
         val progress = asset.progress

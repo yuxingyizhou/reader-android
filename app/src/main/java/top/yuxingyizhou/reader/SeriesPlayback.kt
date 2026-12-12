@@ -10,6 +10,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.FileDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.extractor.DefaultExtractorsFactory
@@ -112,6 +113,13 @@ internal class SeriesPlayback(private val player: ExoPlayer, private val scope: 
     fun speed(value: Float) { player.setPlaybackSpeed(value); refresh() }
     fun pause() { player.pause(); checkpoint(); refresh() }
 
+    fun adoptCloud(asset: SeriesAsset) {
+        if (state.value.chapter?.audio?.key == asset.key) {
+            ready = false
+            clear()
+        }
+    }
+
     fun checkpoint(completed: Boolean = false) {
         if (!ready || resumeAt > 0 && !player.isCurrentMediaItemSeekable || mutable.value.error != null) return
         val source = controller ?: return
@@ -148,12 +156,15 @@ internal class SeriesPlayback(private val player: ExoPlayer, private val scope: 
         ended = false
         lastSaved = resumeAt
         mutable.value = SeriesAudioState(chapter = chapter, position = resumeAt, loading = true, speed = player.playbackParameters.speed)
-        val uri = Uri.parse(ORIGIN + asset.path)
+        val file = source.api.direct.file(asset)
+        val uri = if (file == null) Uri.parse(ORIGIN + asset.path) else Uri.fromFile(file)
         val item = MediaItem.Builder().setMediaId(chapter.id).setUri(uri)
             .setMediaMetadata(MediaMetadata.Builder().setTitle(chapter.title)
                 .setArtist(directory?.title).build()).build()
         val extractors = DefaultExtractorsFactory().setMp3ExtractorFlags(Mp3Extractor.FLAG_ENABLE_INDEX_SEEKING)
-        val media = ProgressiveMediaSource.Factory({ SeriesAudioSource(source.api, asset, uri) }, extractors)
+        val media = ProgressiveMediaSource.Factory({
+            if (file == null) SeriesAudioSource(source.api, asset, uri) else FileDataSource()
+        }, extractors)
             .createMediaSource(item)
         player.setMediaSource(media, resumeAt)
         player.prepare()
