@@ -14,7 +14,18 @@ import android.system.ErrnoException
 import android.system.OsConstants
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -96,40 +107,90 @@ private class PdfRange(private val api: SeriesApi, private val asset: SeriesAsse
     companion object { private const val BLOCK = 256L * 1024 }
 }
 
-private data class PdfView(val zoom: Float = 1f, val offset: Offset = Offset.Zero)
-private data class PdfFrame(val bitmap: Bitmap, val page: Int, val size: IntSize, val view: PdfView)
+private data class PdfPageSize(val width: Int, val height: Int)
+private data class PdfCrop(val left: Float, val right: Float)
+private data class PdfTile(
+    val page: Int, val top: Int, val height: Int, val pageHeight: Int,
+    val scale: Float, val width: Int, val cropLeft: Float
+)
+private data class PdfAnchor(val page: Int, val offset: Double)
+private const val TILE_HEIGHT = 640
+
+private fun pdfTiles(pages: List<PdfPageSize>, viewport: Int, zoom: Float, crops: Map<Int, PdfCrop>): List<PdfTile> =
+    buildList {
+        for ((index, size) in pages.withIndex()) {
+            val page = index + 1
+            val crop = crops[page]
+            val fullWidth = (crop?.let { it.right - it.left } ?: size.width.toFloat()).coerceAtLeast(1f)
+            val scale = viewport * zoom / fullWidth
+            val pageHeight = (size.height * scale).toInt().coerceIn(1, 1_000_000)
+            val width = (viewport * zoom).toInt()
+            for (offset in 0 until pageHeight step TILE_HEIGHT) {
+                add(PdfTile(page, offset, min(TILE_HEIGHT, pageHeight - offset), pageHeight, scale, width, crop?.left ?: 0f))
+            }
+        }
+    }
 
 private class SeriesPdfDocument(private val renderer: PdfRenderer, private val thread: HandlerThread,
                                 private val callback: PdfRange) : Closeable {
-    val pageCount = renderer.pageCount
+    @Synchronized
+    fun pageSizes() = (0 until renderer.pageCount).map { index ->
+        renderer.openPage(index).use { PdfPageSize(it.width, it.height) }
+    }
 
     @Synchronized
-    fun render(page: Int, size: IntSize, view: PdfView): PdfFrame {
+    fun render(tile: PdfTile, viewport: Int, horizontal: Int): Bitmap {
         try {
-            return renderer.openPage(page - 1).use { source ->
-                val density = min(1f, sqrt(3_000_000f / (size.width.toFloat() * size.height)))
-                val viewportWidth = max(1, (size.width * density).toInt())
-                val viewportHeight = max(1, (size.height * density).toInt())
-                val width = viewportWidth.toFloat()
-                val height = viewportHeight.toFloat()
-                val fit = min(width / source.width, height / source.height) * .97f * view.zoom
-                val matrix = Matrix().apply {
-                    setScale(fit, fit)
-                    postTranslate((width - source.width * fit) / 2 + view.offset.x * density,
-                        (height - source.height * fit) / 2 + view.offset.y * density)
-                }
-                val bitmap = Bitmap.createBitmap(viewportWidth, viewportHeight, Bitmap.Config.ARGB_8888)
+            return renderer.openPage(tile.page - 1).use { source ->
+                // Each backing bitmap is bounded by the viewport and one tile, even for a poster PDF.
+                val density = min(1f, 1440f / viewport)
+                val bitmap = Bitmap.createBitmap(max(1, (viewport * density).toInt()),
+                    max(1, (tile.height * density).toInt()), Bitmap.Config.ARGB_8888)
                 bitmap.eraseColor(AndroidColor.WHITE)
+                val matrix = Matrix().apply {
+                    setScale(tile.scale * density, tile.scale * density)
+                    postTranslate(-(tile.cropLeft * tile.scale + horizontal) * density, -tile.top * density)
+                }
                 try {
                     source.render(bitmap, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                 } catch (error: Exception) {
                     bitmap.recycle()
                     throw error
                 }
-                PdfFrame(bitmap, page, size, view)
+                bitmap
             }
         } catch (error: Exception) {
             throw callback.failure ?: error
+        }
+    }
+
+    @Synchronized
+    fun crop(page: Int): PdfCrop = renderer.openPage(page - 1).use { source ->
+        val scale = min(200f / source.width, 1000f / source.height)
+        val width = (source.width * scale).toInt().coerceAtLeast(1)
+        val height = (source.height * scale).toInt().coerceAtLeast(1)
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        try {
+            bitmap.eraseColor(AndroidColor.WHITE)
+            val transform = Matrix().apply { setScale(scale, scale) }
+            source.render(bitmap, null, transform, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            val pixels = IntArray(width * height)
+            bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+            var left = width
+            var right = -1
+            for (y in 0 until height) {
+                for (x in 0 until width) {
+                    val color = pixels[y * width + x]
+                    if (AndroidColor.red(color) < 218 || AndroidColor.green(color) < 218 || AndroidColor.blue(color) < 218) {
+                        left = min(left, x)
+                        right = max(right, x)
+                    }
+                }
+            }
+            if (right - left < width / 4) PdfCrop(0f, source.width.toFloat())
+            else PdfCrop(((left - 3) / scale).coerceAtLeast(0f), ((right + 4) / scale).coerceAtMost(source.width.toFloat()))
+        } finally {
+            bitmap.recycle()
         }
     }
 
@@ -163,23 +224,53 @@ private class SeriesPdfDocument(private val renderer: PdfRenderer, private val t
 internal fun SeriesPdf(chapter: SeriesChapter, asset: SeriesAsset, progress: SeriesProgress, controller: SeriesController,
                        modifier: Modifier = Modifier) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val list = rememberLazyListState()
+    val pageOffset = progress.pageOffset ?: 0.0
+    var anchor by remember(asset.key) { mutableStateOf(PdfAnchor(max(1, progress.position.toInt()), pageOffset)) }
     var document by remember(asset.key) { mutableStateOf<SeriesPdfDocument?>(null) }
-    var page by remember(asset.key) { mutableIntStateOf(max(1, progress.position.toInt())) }
+    var pages by remember(asset.key) { mutableStateOf<List<PdfPageSize>>(emptyList()) }
+    var viewport by remember { mutableStateOf(IntSize.Zero) }
+    var zoom by remember(asset.key) { mutableFloatStateOf(1f) }
+    var horizontal by remember(asset.key) { mutableIntStateOf(0) }
+    var crops by remember(asset.key) { mutableStateOf<Map<Int, PdfCrop>>(emptyMap()) }
     var error by remember(asset.key) { mutableStateOf<String?>(null) }
     var retry by remember(asset.key) { mutableIntStateOf(0) }
-    var frame by remember(asset.key) { mutableStateOf<PdfFrame?>(null) }
-    var size by remember { mutableStateOf(IntSize.Zero) }
-    var view by remember(asset.key) { mutableStateOf(PdfView()) }
+
+    val tiles = remember(pages, viewport.width, zoom, crops) {
+        if (viewport.width == 0) emptyList() else pdfTiles(pages, viewport.width, zoom, crops)
+    }
+    var activeTiles by remember { mutableStateOf<List<PdfTile>?>(null) }
+
+    fun currentAnchor(): PdfAnchor {
+        val active = activeTiles ?: return anchor
+        val tile = active.getOrNull(list.firstVisibleItemIndex) ?: return anchor
+        return PdfAnchor(tile.page, ((tile.top + list.firstVisibleItemScrollOffset) / tile.pageHeight.toDouble()).coerceIn(0.0, 1.0))
+    }
+
+    fun save(location: PdfAnchor) {
+        val old = controller.value(asset)
+        val normalized = (location.offset * 1000).roundToInt() / 1000.0
+        if (old.position != location.page.toDouble() || old.pageOffset != normalized) {
+            controller.remember(chapter, SeriesKind.PDF)
+            controller.save(asset, location.page.toDouble(), old.complete, pageOffset = normalized)
+        }
+    }
 
     LaunchedEffect(asset.key, retry) {
         error = null
-        frame = null
         var opened: SeriesPdfDocument? = null
         try {
-            withContext(Dispatchers.IO) { opened = SeriesPdfDocument.open(context, controller.api, asset) }
-            val ready = checkNotNull(opened)
-            page = page.coerceIn(1, ready.pageCount)
-            document = ready
+            val sizes = withContext(Dispatchers.IO) {
+                SeriesPdfDocument.open(context, controller.api, asset).let {
+                    opened = it
+                    it.pageSizes()
+                }
+            }
+            require(sizes.isNotEmpty())
+            document = checkNotNull(opened)
+            pages = sizes
             awaitCancellation()
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -192,73 +283,130 @@ internal fun SeriesPdf(chapter: SeriesChapter, asset: SeriesAsset, progress: Ser
         }
     }
 
-    LaunchedEffect(document, page, size, view) {
-        val source = document ?: return@LaunchedEffect
-        if (size.width <= 0 || size.height <= 0) return@LaunchedEffect
-        if (frame?.page == page) delay(160)
-        try {
-            frame = withContext(Dispatchers.IO) { source.render(page, size, view) }
-            if (controller.value(asset).position != page.toDouble()) {
-                controller.save(asset, page.toDouble(), controller.value(asset).complete)
+    LaunchedEffect(tiles) {
+        activeTiles = null
+        if (tiles.isEmpty()) return@LaunchedEffect
+        val page = anchor.page.coerceIn(1, pages.size)
+        val first = tiles.indexOfFirst { it.page == page }
+        val offset = (tiles[first].pageHeight * anchor.offset).toInt().coerceIn(0, tiles[first].pageHeight - 1)
+        val index = first + offset / TILE_HEIGHT
+        list.scrollToItem(index, offset % TILE_HEIGHT)
+        activeTiles = tiles
+    }
+
+    LaunchedEffect(activeTiles) {
+        if (activeTiles == null) return@LaunchedEffect
+        snapshotFlow { currentAnchor() to list.isScrollInProgress }.collectLatest { (location, scrolling) ->
+            anchor = location
+            if (!scrolling) {
+                delay(350)
+                save(location)
             }
-            error = null
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            error = controller.mediaError(failure, "此页暂时无法显示")
         }
     }
+    val onClose by rememberUpdatedState { if (activeTiles != null) save(currentAnchor()) }
+    DisposableEffect(asset.key) { onDispose { onClose() } }
 
     fun changePage(delta: Int) {
-        val total = document?.pageCount ?: return
-        val next = (page + delta).coerceIn(1, total)
-        if (next == page) return
-        controller.remember(chapter, SeriesKind.PDF)
-        page = next
-        view = PdfView()
+        val next = (anchor.page + delta).coerceIn(1, pages.size)
+        val index = tiles.indexOfFirst { it.page == next }
+        if (index >= 0) scope.launch { list.scrollToItem(index) }
     }
 
-    fun transform(scale: Float, pan: Offset) {
-        val zoom = (view.zoom * scale).coerceIn(1f, 4f)
-        val edgeX = size.width * (zoom - 1) / 2
-        val edgeY = size.height * (zoom - 1) / 2
-        val next = view.offset * (zoom / view.zoom) + pan
-        view = PdfView(zoom, Offset(next.x.coerceIn(-edgeX, edgeX), next.y.coerceIn(-edgeY, edgeY)))
+    fun setZoom(value: Float) {
+        anchor = currentAnchor()
+        zoom = value.coerceIn(1f, 3f)
+        horizontal = ((viewport.width * (zoom - 1)) / 2).toInt()
     }
 
     Column(modifier) {
+        val source = document
         Box(Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant)
-            .padding(6.dp).clipToBounds().onSizeChanged { size = it }
-            .pointerInput(asset.key) { detectTransformGestures { _, pan, zoom, _ -> transform(zoom, pan) } },
-            contentAlignment = Alignment.Center) {
-            val image = frame
+            .padding(horizontal = 5.dp).clipToBounds().onSizeChanged { viewport = it }
+            .semantics { if (activeTiles != null) contentDescription = "讲义第 ${anchor.page} 页" }
+            .pointerInput(asset.key) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    var factor = 1f
+                    var shift = 0f
+                    var multitouch = false
+                    do {
+                        val event = awaitPointerEvent()
+                        if (event.changes.count { it.pressed } >= 2) {
+                            multitouch = true
+                            factor *= event.calculateZoom()
+                            shift += event.calculatePan().x
+                            event.changes.forEach { it.consume() }
+                        }
+                    } while (event.changes.any { it.pressed })
+                    if (multitouch) {
+                        if (factor !in .96f..1.04f) setZoom(zoom * factor)
+                        horizontal = (horizontal - shift).toInt().coerceIn(0,
+                            (viewport.width * (zoom - 1)).coerceAtLeast(0f).toInt())
+                    }
+                }
+            }, contentAlignment = Alignment.Center) {
             when {
                 error != null -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(checkNotNull(error))
                     TextButton({ retry++ }) { Text("重新加载讲义") }
                 }
-                image == null || image.page != page || image.size != size -> CircularProgressIndicator()
-                else -> {
-                    val bitmap = remember(image) { image.bitmap.asImageBitmap() }
-                    Image(bitmap, "讲义第 $page 页", Modifier.fillMaxSize().graphicsLayer {
-                        val ratio = view.zoom / image.view.zoom
-                        scaleX = ratio
-                        scaleY = ratio
-                        translationX = view.offset.x - image.view.offset.x * ratio
-                        translationY = view.offset.y - image.view.offset.y * ratio
-                        clip = true
-                    }, contentScale = ContentScale.FillBounds)
+                source == null || tiles.isEmpty() -> CircularProgressIndicator()
+                else -> LazyColumn(state = list, modifier = Modifier.fillMaxSize()) {
+                    items(tiles.size) { index ->
+                        val tile = tiles[index]
+                        val bitmap by produceState<Bitmap?>(null, tile, source, viewport.width, horizontal) {
+                            value = null
+                            try {
+                                value = withContext(Dispatchers.IO) {
+                                    source.render(tile, viewport.width, horizontal.coerceIn(0, max(0, tile.width - viewport.width)))
+                                }
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (failure: Exception) {
+                                error = controller.mediaError(failure, "此页暂时无法显示")
+                            }
+                        }
+                        Box(Modifier.fillMaxWidth().height(with(density) { tile.height.toDp() })
+                            .background(androidx.compose.ui.graphics.Color.White)) {
+                            bitmap?.let {
+                                Image(remember(it) { it.asImageBitmap() }, null, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
+                            }
+                        }
+                    }
+                    val finalSpace = (viewport.height - tiles.last().pageHeight).coerceAtLeast(0)
+                    if (finalSpace > 0) item { Spacer(Modifier.height(with(density) { finalSpace.toDp() })) }
                 }
             }
         }
-        val total = document?.pageCount
-        if (total != null) {
+        if (pages.isNotEmpty()) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                TextButton({ changePage(-1) }, enabled = page > 1) { Text("上一页") }
-                Text("$page / $total", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
-                TextButton({ transform(.8f, Offset.Zero) }, enabled = view.zoom > 1f) { Text("−") }
-                TextButton({ transform(1.25f, Offset.Zero) }, enabled = view.zoom < 4f) { Text("+") }
-                TextButton({ changePage(1) }, enabled = page < total) { Text("下一页") }
+                if (pages.size > 1) TextButton({ changePage(-1) }, enabled = anchor.page > 1) { Text("上一页") }
+                val current = pages[anchor.page.coerceIn(1, pages.size) - 1]
+                val location = if (current.height.toFloat() / current.width > 2.5f)
+                    "本页 ${(anchor.offset * 100).roundToInt()}%" else "${anchor.page} / ${pages.size}"
+                Text(location, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                TextButton({ setZoom(zoom / 1.25f) }, enabled = zoom > 1f, contentPadding = PaddingValues(6.dp)) { Text("−") }
+                TextButton({ setZoom(zoom * 1.25f) }, enabled = zoom < 3f, contentPadding = PaddingValues(6.dp)) { Text("+") }
+                if (pages.size > 1) TextButton({ changePage(1) }, enabled = anchor.page < pages.size) { Text("下一页") }
+            }
+            if (source != null && pages.size == 1) {
+                TextButton({
+                    val page = anchor.page
+                    anchor = currentAnchor()
+                    if (crops.containsKey(page)) crops = crops - page
+                    else scope.launch {
+                        try {
+                            val bounds = withContext(Dispatchers.IO) { source.crop(page) }
+                            anchor = currentAnchor()
+                            crops = crops + (page to bounds)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            error = controller.mediaError(failure, "无法计算讲义内容宽度")
+                        }
+                    }
+                }, Modifier.align(Alignment.End)) { Text(if (crops.containsKey(anchor.page)) "适应整页宽度" else "内容宽度") }
             }
         }
     }

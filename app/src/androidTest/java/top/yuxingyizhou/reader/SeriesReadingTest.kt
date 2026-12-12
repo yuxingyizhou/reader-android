@@ -39,6 +39,52 @@ class SeriesReadingTest {
     private val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
 
     @Test
+    fun scrollsAndResumesAOnePagePoster() {
+        val server = SeriesFixture(longPage = true)
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            activity.onActivity { host ->
+                host.setContent {
+                    val scope = rememberCoroutineScope()
+                    val controller = remember { SeriesController(host.applicationContext, UUID.randomUUID().toString(),
+                        server.api, scope) {} }
+                    val audio = remember { SeriesAudio(host.applicationContext, controller, scope) }
+                    val state by controller.state.collectAsStateWithLifecycle()
+                    val playback by audio.state.collectAsStateWithLifecycle()
+                    val scroll = rememberLazyListState()
+                    LaunchedEffect(Unit) { controller.start() }
+                    DisposableEffect(Unit) { onDispose { audio.close() } }
+                    MaterialTheme {
+                        val chapter = state.lesson
+                        if (chapter == null) SeriesBrowse(state, playback, controller, audio, scroll,
+                            "", {}, controller::directory)
+                        else SeriesLesson(chapter, state, playback, controller, audio)
+                    }
+                }
+            }
+            tap(By.text("测试专栏"))
+            tap(By.text("PDF 与音频"))
+            waitFor(By.desc("讲义第 1 页"))
+            repeat(3) {
+                device.swipe(device.displayWidth / 2, device.displayHeight * 3 / 4,
+                    device.displayWidth / 2, device.displayHeight / 3, 28)
+            }
+            tap(By.desc("返回"))
+            val deadline = android.os.SystemClock.elapsedRealtime() + 5_000
+            while (server.pageOffset() <= .05 && android.os.SystemClock.elapsedRealtime() < deadline) {
+                android.os.SystemClock.sleep(100)
+            }
+            val saved = server.pageOffset()
+            assertTrue("Expected a nonzero fraction of the page, got $saved", saved in .05..0.85)
+            tap(By.text("PDF 与音频"))
+            waitFor(By.desc("讲义第 1 页"))
+            val location = device.wait(Until.findObject(By.textStartsWith("本页 ")), 8_000)
+            assertNotNull(location)
+            val percent = location.text.removePrefix("本页 ").removeSuffix("%").toInt()
+            assertEquals(saved, percent / 100.0, 0.03)
+        }
+    }
+
+    @Test
     fun keepsOnePlaybackSessionAcrossScreenOffAndContinuesToNextAudio() {
         val server = SeriesFixture(firstDuration = 6)
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
@@ -146,7 +192,7 @@ class SeriesReadingTest {
     }
 }
 
-private class SeriesFixture(firstDuration: Int = 60) {
+private class SeriesFixture(firstDuration: Int = 60, private val longPage: Boolean = false) {
     val first = "b".repeat(32)
     val second = "c".repeat(32)
     private val series = "a".repeat(32)
@@ -157,6 +203,7 @@ private class SeriesFixture(firstDuration: Int = 60) {
     val ranges = ConcurrentLinkedQueue<String>()
 
     fun position(id: String, kind: String) = progress["$id/$kind"]?.getDouble("position") ?: 0.0
+    fun pageOffset() = progress["$first/pdf"]?.optDouble("pageOffset", 0.0) ?: 0.0
 
     val api = ReaderApi(transport = OkHttpClient.Builder().addInterceptor { chain ->
         val request = chain.request()
@@ -193,6 +240,7 @@ private class SeriesFixture(firstDuration: Int = 60) {
                 val revision = input.getLong("revision")
                 assertEquals(previous.getLong("revision"), revision)
                 JSONObject().put("position", input.getDouble("position")).put("complete", input.getBoolean("complete"))
+                    .put("pageOffset", input.opt("pageOffset"))
                     .put("revision", revision + 1).also { progress["$id/$kind"] = it }
             }
         }
@@ -215,8 +263,8 @@ private class SeriesFixture(firstDuration: Int = 60) {
     private fun samplePdf(): ByteArray {
         val document = PdfDocument()
         return try {
-            for (index in 1..3) {
-                val page = document.startPage(PdfDocument.PageInfo.Builder(440, 620, index).create())
+            for (index in 1..if (longPage) 1 else 3) {
+                val page = document.startPage(PdfDocument.PageInfo.Builder(440, if (longPage) 6200 else 620, index).create())
                 draw(page.canvas, index)
                 document.finishPage(page)
             }
@@ -232,6 +280,10 @@ private class SeriesFixture(firstDuration: Int = 60) {
             color = Color.BLACK
             textSize = 24f
         })
+        if (longPage) {
+            val text = Paint().apply { color = Color.BLACK; textSize = 19f }
+            repeat(100) { canvas.drawText("Reading position fixture, line ${it+1}", 30f, 100f + it * 58, text) }
+        }
     }
 
     private fun sampleAudio(seconds: Int): ByteArray {

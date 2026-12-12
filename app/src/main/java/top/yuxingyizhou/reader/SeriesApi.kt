@@ -6,7 +6,8 @@ import org.json.JSONObject
 import java.io.IOException
 
 internal enum class SeriesKind(val wire: String) { PDF("pdf"), AUDIO("audio") }
-internal data class SeriesProgress(val position: Double, val complete: Boolean, val revision: Long)
+internal data class SeriesProgress(val position: Double, val complete: Boolean, val revision: Long,
+                                   val pageOffset: Double? = null)
 internal data class SeriesAsset(val chapter: String, val kind: SeriesKind, val bytes: Long, val available: Boolean,
                                 val progress: SeriesProgress) {
     val path get() = "/api/series/chapters/$chapter/media/${kind.wire}"
@@ -48,6 +49,7 @@ internal class SeriesApi(private val api: ReaderApi) {
         val request = JSONObject().put("kind", asset.kind.wire)
             .put("position", if (asset.kind == SeriesKind.PDF) value.position.toInt() else value.position)
             .put("complete", value.complete).put("revision", value.revision)
+        if (asset.kind == SeriesKind.PDF) value.pageOffset?.let { request.put("pageOffset", it) }
         return progress(api.json("/api/series/chapters/${asset.chapter}/progress", request, method = "PUT") as JSONObject)
     }
 
@@ -70,7 +72,8 @@ internal class SeriesApi(private val api: ReaderApi) {
 
     private fun data(path: String) = api.json(path) as JSONObject
     private fun progress(value: JSONObject) = SeriesProgress(value.getDouble("position").coerceAtLeast(0.0),
-        value.getBoolean("complete"), value.getLong("revision"))
+        value.getBoolean("complete"), value.getLong("revision"),
+        value.optDouble("pageOffset", Double.NaN).takeIf { it in 0.0..1.0 })
 
     private fun asset(chapter: String, kind: SeriesKind, json: JSONObject?): SeriesAsset? {
         json ?: return null

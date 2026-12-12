@@ -111,12 +111,14 @@ internal class SeriesController(context: Context, val owner: String, reader: Rea
 
     fun value(asset: SeriesAsset) = mutable.value.progress[asset.key] ?: asset.progress
 
-    fun save(asset: SeriesAsset, position: Double, complete: Boolean, syncScope: CoroutineScope = scope) {
+    fun save(asset: SeriesAsset, position: Double, complete: Boolean, pageOffset: Double? = null,
+             syncScope: CoroutineScope = scope) {
         val slot = writes.getOrPut(asset.key) { Write(asset.progress) }
         if (slot.conflict) return
         val old = slot.pending ?: slot.known
-        if (old.position == position && old.complete == complete) return
-        val pending = SeriesProgress(position, complete, slot.known.revision)
+        val offset = pageOffset ?: old.pageOffset?.takeIf { old.position == position }
+        if (old.position == position && old.complete == complete && old.pageOffset == offset) return
+        val pending = SeriesProgress(position, complete, slot.known.revision, offset)
         slot.pending = pending
         persist(asset, pending)
         publish(asset, pending)
@@ -149,10 +151,11 @@ internal class SeriesController(context: Context, val owner: String, reader: Rea
             assets[item.key] = item
             val slot = writes[item.key]
             if (slot == null || !slot.running && (slot.pending == null || item.progress.revision > slot.known.revision)) {
+                val known = withLocalAnchor(item)
                 val pending = savedPending(item)
-                writes[item.key] = Write(item.progress, pending)
+                writes[item.key] = Write(known, pending)
                 if (pending == null) preferences.edit().remove(ownerKey + "pending:${item.key}").apply()
-                publish(item, pending ?: item.progress)
+                publish(item, pending ?: known)
                 if (pending != null) writes[item.key]?.let { flush(item, it) }
             }
         }
@@ -165,7 +168,12 @@ internal class SeriesController(context: Context, val owner: String, reader: Rea
             try {
                 while (slot.pending != null) {
                     val pending = checkNotNull(slot.pending)
-                    val saved = withContext(Dispatchers.IO) { api.save(asset, pending.copy(revision = slot.known.revision)) }
+                    val response = withContext(Dispatchers.IO) { api.save(asset, pending.copy(revision = slot.known.revision)) }
+                    val saved = response.copy(pageOffset = response.pageOffset ?: pending.pageOffset)
+                    saved.pageOffset?.let { offset ->
+                        preferences.edit().putString(ownerKey + "anchor:${asset.key}",
+                            "${saved.revision}:${saved.position}:$offset").apply()
+                    }
                     slot.known = saved
                     if (slot.pending == pending) {
                         slot.pending = null
@@ -199,15 +207,25 @@ internal class SeriesController(context: Context, val owner: String, reader: Rea
 
     private fun persist(asset: SeriesAsset, value: SeriesProgress) {
         val data = JSONObject().put("position", value.position).put("complete", value.complete)
-            .put("revision", value.revision)
+            .put("revision", value.revision).put("pageOffset", value.pageOffset)
         preferences.edit().putString(ownerKey + "pending:${asset.key}", data.toString()).apply()
     }
 
     private fun savedPending(asset: SeriesAsset): SeriesProgress? = runCatching {
         val data = JSONObject(preferences.getString(ownerKey + "pending:${asset.key}", null) ?: return null)
         if (data.getLong("revision") != asset.progress.revision) return null
-        SeriesProgress(data.getDouble("position"), data.getBoolean("complete"), data.getLong("revision"))
+        SeriesProgress(data.getDouble("position"), data.getBoolean("complete"), data.getLong("revision"),
+            data.optDouble("pageOffset", Double.NaN).takeIf { it in 0.0..1.0 })
     }.getOrNull()
+
+    private fun withLocalAnchor(asset: SeriesAsset): SeriesProgress {
+        val progress = asset.progress
+        if (asset.kind != SeriesKind.PDF || progress.pageOffset != null) return progress
+        val stored = preferences.getString(ownerKey + "anchor:${asset.key}", null)?.split(':') ?: return progress
+        if (stored.size != 3 || stored[0].toLongOrNull() != progress.revision ||
+            stored[1].toDoubleOrNull() != progress.position) return progress
+        return progress.copy(pageOffset = stored[2].toDoubleOrNull()?.takeIf { it in 0.0..1.0 })
+    }
 
     private fun runLoad(fallback: String, block: suspend () -> Unit) {
         loadJob?.cancel()
