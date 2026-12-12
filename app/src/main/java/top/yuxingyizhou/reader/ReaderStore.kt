@@ -66,7 +66,8 @@ internal data class OnlineHistory(
     fun file() = RemoteFile(id, filename, bytes, hash)
 }
 
-internal data class ReadingSelection(val book: LocalBook, val remote: RemoteFile? = null) {
+internal data class ReadingSelection(val book: LocalBook, val remote: RemoteFile? = null,
+                                     val resume: RemoteReadingProgress? = null) {
     constructor(shelf: ShelfBook, file: RemoteFile) : this(
         LocalBook(shelf.owner, file.id, shelf.entryId, shelf.bookId, file.hash, file.filename,
             shelf.title, shelf.author, false), file

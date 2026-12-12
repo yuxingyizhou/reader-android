@@ -14,7 +14,7 @@ import androidx.media3.datasource.FileDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.extractor.DefaultExtractorsFactory
-import androidx.media3.extractor.mp3.Mp3Extractor
+import androidx.media3.extractor.ExtractorsFactory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -161,7 +161,9 @@ internal class SeriesPlayback(private val player: ExoPlayer, private val scope: 
         val item = MediaItem.Builder().setMediaId(chapter.id).setUri(uri)
             .setMediaMetadata(MediaMetadata.Builder().setTitle(chapter.title)
                 .setArtist(directory?.title).build()).build()
-        val extractors = DefaultExtractorsFactory().setMp3ExtractorFlags(Mp3Extractor.FLAG_ENABLE_INDEX_SEEKING)
+        val extractors = ExtractorsFactory {
+            DefaultExtractorsFactory().setMp3ExtractorFlags(seriesMp3Flags(source.api, asset, file)).createExtractors()
+        }
         val media = ProgressiveMediaSource.Factory({
             if (file == null) SeriesAudioSource(source.api, asset, uri) else FileDataSource()
         }, extractors)

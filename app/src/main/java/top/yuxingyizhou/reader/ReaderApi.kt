@@ -119,6 +119,8 @@ internal class ApiFailure(val status: Int, val code: String?) : IOException(code
 
 internal data class RemotePage<T>(val items: List<T>, val pages: Int)
 internal data class RemoteFile(val id: String, val filename: String, val bytes: Long, val hash: String)
+internal data class RemoteReadingProgress(val bookId: String, val hash: String, val uploadId: String?,
+                                          val progress: Double, val updatedAt: Long)
 
 internal class ReaderApi(initial: List<Cookie> = emptyList(), transport: OkHttpClient.Builder = OkHttpClient.Builder()) {
     private val cookies = AccountCookies(initial)
@@ -160,6 +162,21 @@ internal class ReaderApi(initial: List<Cookie> = emptyList(), transport: OkHttpC
 
     fun readingDays(): Map<String, Int> = rpc("reading_summary", JSONObject())
         .getJSONArray("days").objects().associate { it.getString("day") to it.getInt("seconds").coerceAtLeast(0) }
+
+    fun recentReading(): List<RemoteReadingProgress> = buildList {
+        var cursor: String? = null
+        val seenCursors = mutableSetOf<String>()
+        do {
+            val page = json("/api/reader/recent", query = cursor?.let { mapOf("cursor" to it) }.orEmpty()) as JSONObject
+            page.getJSONArray("items").objects().forEach { item ->
+                val scope = item.getJSONObject("scope")
+                val progress = item.getJSONObject("position").getDouble("progress")
+                if (progress in 0.0..1.0) add(RemoteReadingProgress(scope.getString("bookId"), scope.getString("hash"),
+                    item.stringOrNull("uploadId"), progress, item.getLong("updatedAt")))
+            }
+            cursor = page.stringOrNull("nextCursor")?.takeIf(seenCursors::add)
+        } while (cursor != null)
+    }
 
     fun versions(bookId: String, page: Int): RemotePage<RemoteFile> {
         val data = json("/api/reader/uploads", query = mapOf("bookId" to bookId, "page" to page.toString())) as JSONObject

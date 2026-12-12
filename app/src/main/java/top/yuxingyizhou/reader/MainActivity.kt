@@ -2,6 +2,7 @@ package top.yuxingyizhou.reader
 
 import android.net.Uri
 import android.content.Context
+import android.net.ConnectivityManager
 import android.graphics.Bitmap
 import android.graphics.drawable.BitmapDrawable
 import android.os.Bundle
@@ -98,7 +99,9 @@ import androidx.lifecycle.LifecycleEventObserver
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.Instant
 
@@ -240,8 +243,21 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
             }
         }
     }
-    val featured = remember(books) { books.sortedByDescending { it.lastReadAt ?: 0L }.take(6) }
     var tab by rememberSaveable { mutableStateOf(LibraryTab.HOME) }
+    val cloudProgress by produceState<List<RemoteReadingProgress>>(emptyList(), user.api) {
+        if (host.getSystemService(ConnectivityManager::class.java).activeNetwork != null) {
+            try {
+                value = withContext(Dispatchers.IO) { user.api.recentReading() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: ApiFailure) {
+                model.rejectSession(user.api, failure)
+            } catch (_: Exception) {
+                // The existing local history is still available.
+            }
+        }
+    }
+    val featured = remember(books, cloudProgress) { inProgressBooks(books, cloudProgress) }
     var section by rememberSaveable { mutableStateOf(ShelfSection.BOOKS) }
     var query by rememberSaveable { mutableStateOf("") }
     var downloads by rememberSaveable { mutableStateOf(false) }
@@ -331,7 +347,18 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
                 LibraryTab.HOME -> ReaderHome(featured, user.api, model.store, books.size,
                     books.count { it.display.local.isNotEmpty() }, busy,
                     loadActivity = user.api::readingDays, settings = { tab = LibraryTab.SETTINGS }, showShelf = showBooks) { book, primary ->
-                    if (primary && book.reading != null) reading = book.reading else openBook(book.display)
+                    val cloud = book.cloud
+                    val shelf = book.display.remote
+                    when {
+                        !primary -> openBook(book.display)
+                        book.reading != null -> reading = book.reading
+                        cloud?.uploadId != null && shelf != null -> model.versions(shelf) { versions ->
+                            val matching = versions.firstOrNull { it.id == cloud.uploadId && it.hash == cloud.hash }
+                            if (matching != null) reading = ReadingSelection(shelf, matching).copy(resume = cloud)
+                            else openBook(book.display)
+                        }
+                        else -> openBook(book.display)
+                    }
                 }
                 LibraryTab.BOOKS -> Bookshelf(section, { section = it }, books, downloads,
                     { downloads = it; job.launch { grid.scrollToItem(0) } },
@@ -353,6 +380,9 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
             }
         }
 
+        if (tab != LibraryTab.SERIES) audioState.chapter?.let {
+            SeriesAudioBar(it, audioState, seriesState, series, audio)
+        }
         NavigationBar(containerColor = panel, windowInsets = androidx.compose.foundation.layout.WindowInsets(0.dp)) {
             val colors = NavigationBarItemDefaults.colors(indicatorColor = tint, selectedIconColor = moss,
                 selectedTextColor = moss, unselectedIconColor = secondaryInk, unselectedTextColor = secondaryInk)

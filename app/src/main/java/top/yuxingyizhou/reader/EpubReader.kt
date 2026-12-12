@@ -203,7 +203,9 @@ internal fun EpubReader(host: MainActivity, model: ReaderViewModel, user: Signed
                         checkNotNull(record.entryId), it.filename, it.bytes))
                 }
                 val position = model.store.shelf.position(record.owner, record.id, record.hash)
-                val initialLocation = position?.locator?.let { runCatching { Locator.fromJSON(JSONObject(it)) }.getOrNull() }
+                val cloud = selection.resume?.takeIf { it.hash == record.hash && it.updatedAt > (position?.updatedAt ?: 0L) }
+                val localLocation = position?.locator?.let { runCatching { Locator.fromJSON(JSONObject(it)) }.getOrNull() }
+                val initialLocation = cloud?.let { pub.locateProgression(it.progress) } ?: localLocation
                 val factory = EpubNavigatorFactory(pub).createFragmentFactory(initialLocation,
                     initialPreferences = style.preferences())
                 fragment = factory.instantiate(host.classLoader, EpubNavigatorFragment::class.java.name) as EpubNavigatorFragment

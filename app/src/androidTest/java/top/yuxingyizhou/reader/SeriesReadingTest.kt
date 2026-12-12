@@ -29,6 +29,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
@@ -255,7 +256,11 @@ class SeriesReadingTest {
 
     @Test
     fun searchesReadsAndResumesWithSeparateProgress() {
-        val server = SeriesFixture()
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val actual = if (InstrumentationRegistry.getArguments().getString("readerActualAudio") == "1")
+            File(instrumentation.targetContext.filesDir, "qa-series.mp3").readBytes() else null
+        val server = SeriesFixture(actualAudio = actual)
+        lateinit var audioCommands: SeriesAudio
         val owner = UUID.randomUUID().toString()
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
             activity.onActivity { host ->
@@ -263,6 +268,7 @@ class SeriesReadingTest {
                     val scope = rememberCoroutineScope()
                     val controller = remember { SeriesController(host.applicationContext, owner, server.api, scope) {} }
                     val audio = remember { SeriesAudio(host.applicationContext, controller, scope) }
+                    SideEffect { audioCommands = audio }
                     val state by controller.state.collectAsStateWithLifecycle()
                     val playback by audio.state.collectAsStateWithLifecycle()
                     val scroll = rememberLazyListState()
@@ -286,18 +292,40 @@ class SeriesReadingTest {
             assertFalse(server.ranges.any { it.startsWith("audio") })
             tap(By.desc("播放音频"))
             waitFor(By.desc("暂停音频"))
+            tap(By.desc("讲义第 1 页"))
+            assertTrue(device.wait(Until.gone(By.text("下一页")), 10_000))
+            assertFalse(device.hasObject(By.desc("暂停音频")))
+            tap(By.desc("讲义第 1 页"))
+            waitFor(By.desc("暂停音频"))
             tap(By.text("下一页"))
             waitFor(By.desc("讲义第 2 页"))
             tap(By.text("+"))
             waitFor(By.desc("讲义第 2 页"))
             assertTrue(device.hasObject(By.desc("暂停音频")))
             tap(By.desc("暂停音频"))
-            seekToFraction(0.70, server)
-            seekToFraction(0.30, server)
+            if (actual == null) {
+                seekToFraction(0.70, server)
+                seekToFraction(0.30, server)
+            } else {
+                for (seconds in listOf(420L, 150L)) {
+                    activity.onActivity { audioCommands.seek(seconds * 1000L) }
+                    waitForPosition(seconds.toDouble(), server)
+                    val audioStart = 10L + (6..9).fold(0L) { size, index ->
+                        (size shl 7) or (actual[index].toLong() and 0x7f)
+                    }
+                    val expectedByte = audioStart + seconds * 4_000
+                    awaitAudioRange(server, expectedByte)
+                }
+            }
             tap(By.text("标记读完"))
             waitFor(By.desc("讲义已读完"))
             tap(By.desc("返回"))
             waitFor(By.text("012"))
+            tap(By.desc("打开音频时间轴"))
+            waitFor(By.desc("音频时间轴"))
+            if (actual != null) waitFor(By.text("13:46"))
+            assertTrue(device.findObject(By.desc("音频时间轴")).isEnabled)
+            device.pressBack()
             assertFalse(device.hasObject(By.text("仅音频章节")))
             tap(By.desc("返回"))
             waitFor(By.textContains("PDF 第 2 页"))
@@ -326,11 +354,25 @@ class SeriesReadingTest {
         val bounds = slider.visibleBounds
         val x = bounds.left + (bounds.width() * fraction).toInt()
         device.click(x, bounds.centerY())
-        val desired = 60 * fraction
+        waitForPosition(60 * fraction, server)
+    }
+
+    private fun waitForPosition(desired: Double, server: SeriesFixture) {
         val deadline = android.os.SystemClock.elapsedRealtime() + 7_000
         while (kotlin.math.abs(server.position(server.first, "audio") - desired) > 2 &&
             android.os.SystemClock.elapsedRealtime() < deadline) android.os.SystemClock.sleep(100)
         assertEquals(desired, server.position(server.first, "audio"), 2.0)
+    }
+
+    private fun awaitAudioRange(server: SeriesFixture, expectedByte: Long) {
+        fun requested() = server.ranges.any { range ->
+            range.startsWith("audio:bytes=") && range.substringAfter('=').substringBefore('-').toLongOrNull()?.let {
+                kotlin.math.abs(it - expectedByte) < 8_000
+            } == true
+        }
+        val deadline = android.os.SystemClock.elapsedRealtime() + 8_000
+        while (!requested() && android.os.SystemClock.elapsedRealtime() < deadline) android.os.SystemClock.sleep(100)
+        assertTrue("The decoder should fetch the media bytes near the requested seek point", requested())
     }
 
     private fun tap(selector: BySelector) {
@@ -340,12 +382,13 @@ class SeriesReadingTest {
     }
 }
 
-private class SeriesFixture(firstDuration: Int = 60, private val longPage: Boolean = false, private val direct: Boolean = false) {
+private class SeriesFixture(firstDuration: Int = 60, private val longPage: Boolean = false,
+                            private val direct: Boolean = false, private val actualAudio: ByteArray? = null) {
     val first = "b".repeat(32)
     val second = "c".repeat(32)
     val series = "a".repeat(32)
     private val pdf = samplePdf()
-    private val audio = sampleAudio(firstDuration)
+    private val audio = actualAudio ?: sampleAudio(firstDuration)
     private val nextAudio = sampleAudio(60)
     private val progress = ConcurrentHashMap<String, JSONObject>()
     val ranges = ConcurrentLinkedQueue<String>()
@@ -370,10 +413,11 @@ private class SeriesFixture(firstDuration: Int = 60, private val longPage: Boole
             val start = limits[0]
             val end = limits[1]
             ranges.add(if (isNext) "next:$range" else "$kind:$range")
+            val mime = if (kind == "pdf") "application/pdf" else if (!isNext && actualAudio != null) "audio/mpeg" else "audio/wav"
             return@addInterceptor response.code(206).message("Partial Content")
                 .header("Content-Range", "bytes $start-$end/${content.size}")
                 .body(content.copyOfRange(start, end + 1)
-                    .toResponseBody((if (kind == "pdf") "application/pdf" else "audio/wav").toMediaType())).build()
+                    .toResponseBody(mime.toMediaType())).build()
         }
         val json = when (path) {
             "/api/series" -> JSONObject().put("items", JSONArray().put(JSONObject()

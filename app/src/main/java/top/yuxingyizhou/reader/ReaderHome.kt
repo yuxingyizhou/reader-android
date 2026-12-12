@@ -63,7 +63,24 @@ import java.time.ZoneId
 import kotlin.math.roundToInt
 
 internal data class HomeBook(val display: DisplayBook, val reading: ReadingSelection?,
-                             val progress: Double?, val lastReadAt: Long?, val addedAt: Long)
+                             val progress: Double?, val lastReadAt: Long?, val addedAt: Long,
+                             val cloud: RemoteReadingProgress? = null)
+
+internal fun inProgressBooks(books: List<HomeBook>, cloud: List<RemoteReadingProgress>): List<HomeBook> {
+    val latestCloud = cloud.sortedByDescending(RemoteReadingProgress::updatedAt)
+        .distinctBy(RemoteReadingProgress::bookId).associateBy(RemoteReadingProgress::bookId)
+    return books.map { book ->
+        val saved = latestCloud[book.display.remote?.bookId]
+        if (saved == null || saved.updatedAt <= (book.lastReadAt ?: 0)) book
+        else {
+            val offline = book.display.local.firstOrNull { it.hash == saved.hash }
+            val selection = offline?.let { ReadingSelection(it.fileRecord(), resume = saved) }
+                ?: book.reading?.takeIf { it.book.hash == saved.hash }?.copy(resume = saved)
+            book.copy(reading = selection, progress = saved.progress, lastReadAt = saved.updatedAt, cloud = saved)
+        }
+    }.filter { book -> book.progress?.let { it > 0.0 && it < 1.0 } == true }
+        .sortedByDescending { it.lastReadAt ?: 0L }
+}
 
 @Composable
 internal fun ReaderHome(books: List<HomeBook>, api: ReaderApi, store: ReaderStore,
@@ -102,7 +119,7 @@ internal fun ReaderHome(books: List<HomeBook>, api: ReaderApi, store: ReaderStor
                 }
             }
         } else {
-            HomeCovers(books, api, store, open)
+            HomeCovers(books, api, store, busy, open)
         }
         val days = activity
         if (days != null) {
@@ -125,7 +142,8 @@ internal fun ReaderHome(books: List<HomeBook>, api: ReaderApi, store: ReaderStor
 }
 
 @Composable
-private fun HomeCovers(books: List<HomeBook>, api: ReaderApi, store: ReaderStore, open: (HomeBook, Boolean) -> Unit) {
+private fun HomeCovers(books: List<HomeBook>, api: ReaderApi, store: ReaderStore, busy: Boolean,
+                       open: (HomeBook, Boolean) -> Unit) {
     val pager = rememberPagerState { books.size }
     val coroutine = rememberCoroutineScope()
     val activeIndex = pager.currentPage.coerceIn(0, books.lastIndex)
@@ -143,49 +161,53 @@ private fun HomeCovers(books: List<HomeBook>, api: ReaderApi, store: ReaderStore
                 val book = books[page]
                 val neighborIndex = if (page < books.lastIndex) page + 1 else page - 1
                 val neighbor = books.getOrNull(neighborIndex)
-                BoxWithConstraints(Modifier.fillMaxWidth().height(254.dp), contentAlignment = Alignment.Center) {
-                    val width = (maxWidth * .43f).coerceIn(94.dp, 151.dp)
-                    val binding = RoundedCornerShape(topStart = 3.dp, bottomStart = 3.dp, topEnd = 8.dp, bottomEnd = 8.dp)
-                    val direction = if (neighborIndex > page) 1 else -1
-                    if (neighbor != null) {
-                        ShelfCover(neighbor.display, api, store, Modifier.width(width * .74f)
-                            .offset(x = width * .57f * direction, y = 16.dp)
-                            .graphicsLayer { rotationZ = 11f * direction; alpha = .76f }
-                            .shadow(9.dp, binding))
-                    }
-                    Box(Modifier.offset(x = if (neighbor == null) 0.dp else width * -.12f * direction)
-                        .shadow(18.dp, binding).clip(binding)
-                        .clickable(onClickLabel = "打开书籍详情") { open(book, false) }) {
-                        ShelfCover(book.display, api, store, Modifier.width(width)) { colors[book.display.key] = it }
-                        Box(Modifier.matchParentSize().background(Brush.horizontalGradient(
-                            0f to Color.Black.copy(alpha = .18f), .045f to Color.White.copy(alpha = .15f),
-                            .095f to Color.Transparent, 1f to Color.Transparent)))
-                    }
-                }
-            }
-            if (books.size > 1) {
-                Row(horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-                    books.forEachIndexed { index, book ->
-                        Box(Modifier.size(36.dp, 30.dp).clickable(onClickLabel = "切换到${book.display.title}") {
-                            coroutine.launch { pager.animateScrollToPage(index) }
-                        }, contentAlignment = Alignment.Center) {
-                            Box(Modifier.size(if (index == activeIndex) 18.dp else 6.dp, 5.dp)
-                                .background(MaterialTheme.colorScheme.primary.copy(alpha = if (index == activeIndex) 1f else .35f), CircleShape))
+                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                    BoxWithConstraints(Modifier.fillMaxWidth().height(254.dp), contentAlignment = Alignment.Center) {
+                        val width = (maxWidth * .46f).coerceIn(94.dp, 160.dp)
+                        val binding = RoundedCornerShape(topStart = 3.dp, bottomStart = 3.dp, topEnd = 8.dp, bottomEnd = 8.dp)
+                        val direction = if (neighborIndex > page) 1 else -1
+                        if (neighbor != null) {
+                            ShelfCover(neighbor.display, api, store, Modifier.width(width * .76f)
+                                .offset(x = width * .67f * direction, y = 16.dp)
+                                .graphicsLayer { rotationZ = 11f * direction; alpha = .8f }
+                                .shadow(9.dp, binding))
+                        }
+                        Box(Modifier.shadow(18.dp, binding).clip(binding)
+                            .clickable(onClickLabel = "打开书籍详情") { open(book, false) }) {
+                            ShelfCover(book.display, api, store, Modifier.width(width)) { colors[book.display.key] = it }
+                            Box(Modifier.matchParentSize().background(Brush.horizontalGradient(
+                                0f to Color.Black.copy(alpha = .18f), .045f to Color.White.copy(alpha = .15f),
+                                .095f to Color.Transparent, 1f to Color.Transparent)))
                         }
                     }
+                    if (books.size in 2..6) {
+                        Row(horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                            books.forEachIndexed { index, target ->
+                                Box(Modifier.size(33.dp, 30.dp).clickable(onClickLabel = "切换到${target.display.title}") {
+                                    coroutine.launch { pager.animateScrollToPage(index) }
+                                }, contentAlignment = Alignment.Center) {
+                                    Box(Modifier.size(if (index == page) 18.dp else 6.dp, 5.dp)
+                                        .background(MaterialTheme.colorScheme.primary.copy(alpha =
+                                            if (index == page) 1f else .35f), CircleShape))
+                                }
+                            }
+                        }
+                    } else if (books.size > 6) {
+                        Text("${page + 1} / ${books.size}", style = MaterialTheme.typography.labelMedium)
+                    }
+                    Text(book.display.title, modifier = Modifier.padding(horizontal = 18.dp, vertical = 3.dp),
+                        fontFamily = FontFamily.Serif, fontSize = 23.sp, lineHeight = 29.sp, fontWeight = FontWeight.SemiBold,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+                    val meta = listOfNotNull(book.display.author.takeIf(String::isNotBlank),
+                        book.progress?.let { "已读 ${(it * 100).roundToInt().coerceAtMost(99)}%" })
+                    if (meta.isNotEmpty()) Text(meta.joinToString(" · "), Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
+                        fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+                    Button(onClick = { open(book, true) }, enabled = !busy,
+                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 16.dp).fillMaxWidth()) {
+                        Text("继续阅读")
+                    }
                 }
-            }
-            Text(active.display.title, modifier = Modifier.padding(horizontal = 18.dp, vertical = 3.dp),
-                fontFamily = FontFamily.Serif, fontSize = 23.sp, lineHeight = 29.sp, fontWeight = FontWeight.SemiBold,
-                maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
-            val meta = listOfNotNull(active.display.author.takeIf(String::isNotBlank),
-                active.progress?.let { "已读 ${(it.coerceIn(0.0, 1.0) * 100).roundToInt()}%" })
-            if (meta.isNotEmpty()) Text(meta.joinToString(" · "), Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
-                fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
-            Button(onClick = { open(active, true) },
-                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 16.dp).fillMaxWidth()) {
-                Text(if (active.lastReadAt != null) "继续阅读" else "打开书籍")
             }
         }
     }

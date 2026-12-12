@@ -11,10 +11,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -192,6 +194,7 @@ internal fun SeriesLesson(chapter: SeriesChapter, state: SeriesState, audioState
         controller.closeLesson()
     }
     BackHandler(onBack = returnToDirectory)
+    var toolsVisible by rememberSaveable(chapter.id) { mutableStateOf(true) }
     val pdf = chapter.pdf?.takeIf { it.available }
     val sources = chapter.available.filter { it.direct != null }
     var mediaRevision by remember(chapter.id) { mutableIntStateOf(0) }
@@ -200,7 +203,7 @@ internal fun SeriesLesson(chapter: SeriesChapter, state: SeriesState, audioState
         controller.api.direct.file(pdf) == null && !controller.api.direct.hasCredential(direct)
     }
     Column(Modifier.fillMaxSize()) {
-        SeriesHeading(chapter.title, returnToDirectory) {
+        if (toolsVisible) SeriesHeading(chapter.title, returnToDirectory) {
             if (pdf != null) {
                 val progress = state.progress[pdf.key] ?: pdf.progress
                 if (progress.position > 0 && !progress.complete) {
@@ -212,7 +215,8 @@ internal fun SeriesLesson(chapter: SeriesChapter, state: SeriesState, audioState
         val player = audioState.chapter?.takeIf { audioState.playing } ?: audioChapter
         if (pdf != null && !pdfLoginRequired) {
             key(mediaRevision) {
-                SeriesPdf(chapter, pdf, state.progress[pdf.key] ?: pdf.progress, controller, Modifier.weight(1f))
+                SeriesPdf(chapter, pdf, state.progress[pdf.key] ?: pdf.progress, controller, Modifier.weight(1f),
+                    toolsVisible = toolsVisible, toggleTools = { toolsVisible = !toolsVisible })
             }
         } else if (pdfLoginRequired) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -260,8 +264,8 @@ internal fun SeriesLesson(chapter: SeriesChapter, state: SeriesState, audioState
                 TextButton(controller::retrySync) { Text("重试同步") }
             }
         }
-        if (sources.isNotEmpty()) SeriesDirectActions(sources, controller, mediaRevision) { mediaRevision++ }
-        if (player != null) SeriesAudioBar(player, audioState, state, controller, audio, audioChapter)
+        if (toolsVisible && sources.isNotEmpty()) SeriesDirectActions(sources, controller, mediaRevision) { mediaRevision++ }
+        if (toolsVisible && player != null) SeriesAudioBar(player, audioState, state, controller, audio, audioChapter)
     }
 }
 
@@ -360,7 +364,7 @@ private fun AudioIcon(playing: Boolean, label: String) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SeriesAudioBar(chapter: SeriesChapter, playback: SeriesAudioState, state: SeriesState,
+internal fun SeriesAudioBar(chapter: SeriesChapter, playback: SeriesAudioState, state: SeriesState,
                            controller: SeriesController, audio: SeriesAudio, currentLesson: SeriesChapter? = null) {
     var expanded by remember { mutableStateOf(false) }
     val isCurrent = playback.chapter?.id == chapter.id
@@ -378,11 +382,13 @@ private fun SeriesAudioBar(chapter: SeriesChapter, playback: SeriesAudioState, s
             verticalAlignment = Alignment.CenterVertically) {
             IconButton({ audio.toggle(chapter) }) { AudioIcon(isCurrent && playback.playing, label) }
             Column(Modifier.weight(1f)) {
-                Row(Modifier.fillMaxWidth().clickable { expanded = true }.heightIn(min = if (duration > 0) 24.dp else 56.dp),
+                Row(Modifier.fillMaxWidth().clickable(onClickLabel = "打开音频时间轴") { expanded = true }
+                    .heightIn(min = if (duration > 0) 24.dp else 56.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(if (isCurrent) playback.error ?: chapter.title else chapter.title, Modifier.weight(1f),
                         maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
                     Text(if (isCurrent && playback.loading) "缓冲中" else remaining, style = MaterialTheme.typography.labelMedium)
+                    if (currentLesson == null) Icon(Icons.Default.KeyboardArrowUp, "打开音频时间轴", Modifier.size(19.dp))
                 }
                 if (duration > 0) {
                     Slider(value = preview ?: (position.toFloat() / duration).coerceIn(0f, 1f), enabled = playback.seekable,
@@ -406,18 +412,23 @@ private fun SeriesAudioBar(chapter: SeriesChapter, playback: SeriesAudioState, s
             Column(Modifier.fillMaxWidth().padding(start = 22.dp, end = 22.dp, bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(chapter.title, style = MaterialTheme.typography.titleLarge)
-                if (duration > 0) {
-                    Slider(value = slider ?: (position.toFloat() / duration).coerceIn(0f, 1f), enabled = playback.seekable,
-                        modifier = Modifier.semantics { contentDescription = "音频进度" },
-                        onValueChange = { slider = it },
-                        onValueChangeFinished = { slider?.let { audio.seek((it * duration).toLong()) }; slider = null })
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text(seriesTimestamp(slider?.let { it * duration / 1000.0 } ?: (position / 1000.0)))
-                        Text(seriesTimestamp(duration / 1000.0))
-                    }
-                    if (!playback.seekable && !playback.loading && playback.error == null)
-                        Text("此音频不支持拖动定位", style = MaterialTheme.typography.bodySmall)
+                Slider(value = slider ?: if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f,
+                    enabled = isCurrent && playback.seekable,
+                    modifier = Modifier.semantics { contentDescription = "音频时间轴" },
+                    onValueChange = { slider = it },
+                    onValueChangeFinished = { slider?.let { audio.seek((it * duration).toLong()) }; slider = null })
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(seriesTimestamp(slider?.let { it * duration / 1000.0 } ?: (position / 1000.0)))
+                    Text(if (duration > 0) seriesTimestamp(duration / 1000.0) else "–:––")
                 }
+                val seekStatus = when {
+                    !isCurrent -> "播放后可查看时长"
+                    playback.error != null -> playback.error
+                    playback.loading && duration <= 0 -> "正在读取音频时长"
+                    !playback.seekable -> "此音频暂不支持拖动定位"
+                    else -> null
+                }
+                seekStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                     TextButton({ audio.seek(position - 15_000) }, enabled = playback.seekable) { Text("快退 15 秒") }
                     Button({ audio.toggle(chapter) }) { Text(if (isCurrent && playback.playing) "暂停" else "播放") }
@@ -431,7 +442,7 @@ private fun SeriesAudioBar(chapter: SeriesChapter, playback: SeriesAudioState, s
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     listOf(0.75f, 1f, 1.25f, 1.5f, 2f).forEach { speed ->
                         FilterChip(selected = playback.speed == speed, onClick = { audio.speed(speed) },
-                            label = { Text("${speed.toString().removeSuffix(".0")}×") })
+                            label = { Text("${speed.toString().removeSuffix(".0")}×", maxLines = 1, softWrap = false) })
                     }
                 }
                 if (currentLesson != null && chapter.id != currentLesson.id) TextButton({

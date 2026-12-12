@@ -66,6 +66,7 @@ class OfflineReadingTest {
             assertNotEquals(store.path(book), store.path(book.copy(owner = bob.id)))
 
             ActivityScenario.launch(MainActivity::class.java).use {
+                tap("打开书架")
                 tap("Reader 离线验收")
                 tap("阅读")
                 tap("目录")
@@ -89,6 +90,7 @@ class OfflineReadingTest {
             store.import(alice, Uri.fromFile(second), "second-fixture.epub")
             ActivityScenario.launch(MainActivity::class.java).use {
                 assertTrue(device.wait(Until.hasObject(By.text("继续阅读")), 15_000))
+                assertFalse(device.hasObject(By.text("Reader 书架样书")))
                 image("reader-home.png")
                 tap("继续阅读")
                 assertTrue(device.wait(Until.hasObject(By.text("目录")), 15_000))
@@ -134,6 +136,21 @@ class OfflineReadingTest {
             source.delete()
             second.delete()
         }
+    }
+
+    @Test
+    fun unfinishedCarouselUsesLatestPositionFromEachBook() {
+        fun book(id: String, position: Double?, updatedAt: Long) =
+            HomeBook(DisplayBook(ShelfBook("owner", id, id, id, "", null, null, null, ""), emptyList()),
+                null, position, updatedAt, 0)
+        val books = listOf(book("unstarted", null, 8), book("finished", 1.0, 7),
+            book("local", 0.4, 5), book("cloud", null, 0), book("completed-on-web", 0.4, 4))
+        val cloud = listOf(RemoteReadingProgress("cloud", "hash", "upload", 0.7, 6),
+            RemoteReadingProgress("completed-on-web", "hash", null, 1.0, 9),
+            RemoteReadingProgress("local", "hash", "upload", 0.2, 3))
+        val featured = inProgressBooks(books, cloud)
+        assertEquals(listOf("cloud", "local"), featured.map { it.display.key })
+        assertEquals(listOf(0.7, 0.4), featured.map { it.progress })
     }
 
     private fun image(name: String) {

@@ -13,15 +13,18 @@ import android.os.storage.StorageManager
 import android.system.ErrnoException
 import android.system.OsConstants
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -229,10 +232,11 @@ private class SeriesPdfDocument(private val renderer: PdfRenderer, private val t
 
 @Composable
 internal fun SeriesPdf(chapter: SeriesChapter, asset: SeriesAsset, progress: SeriesProgress, controller: SeriesController,
-                       modifier: Modifier = Modifier) {
+                       modifier: Modifier = Modifier, toolsVisible: Boolean, toggleTools: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
+    val onTap by rememberUpdatedState(toggleTools)
     val list = rememberLazyListState()
     val pageOffset = progress.pageOffset ?: 0.0
     var anchor by remember(asset.key) { mutableStateOf(PdfAnchor(max(1, progress.position.toInt()), pageOffset)) }
@@ -333,7 +337,13 @@ internal fun SeriesPdf(chapter: SeriesChapter, asset: SeriesAsset, progress: Ser
         val source = document
         Box(Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant)
             .padding(horizontal = 5.dp).clipToBounds().onSizeChanged { viewport = it }
-            .semantics { if (activeTiles != null) contentDescription = "讲义第 ${anchor.page} 页" }
+            .semantics {
+                if (activeTiles != null) {
+                    contentDescription = "讲义第 ${anchor.page} 页"
+                    onClick(if (toolsVisible) "隐藏工具栏" else "显示工具栏") { onTap(); true }
+                }
+            }
+            .pointerInput(asset.key) { detectTapGestures(onTap = { if (activeTiles != null) onTap() }) }
             .pointerInput(asset.key) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
@@ -389,7 +399,7 @@ internal fun SeriesPdf(chapter: SeriesChapter, asset: SeriesAsset, progress: Ser
                 }
             }
         }
-        if (pages.isNotEmpty()) {
+        if (toolsVisible && pages.isNotEmpty()) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (pages.size > 1) TextButton({ changePage(-1) }, enabled = anchor.page > 1) { Text("上一页") }
                 val current = pages[anchor.page.coerceIn(1, pages.size) - 1]
@@ -399,9 +409,7 @@ internal fun SeriesPdf(chapter: SeriesChapter, asset: SeriesAsset, progress: Ser
                 TextButton({ setZoom(zoom / 1.25f) }, enabled = zoom > 1f, contentPadding = PaddingValues(6.dp)) { Text("−") }
                 TextButton({ setZoom(zoom * 1.25f) }, enabled = zoom < 3f, contentPadding = PaddingValues(6.dp)) { Text("+") }
                 if (pages.size > 1) TextButton({ changePage(1) }, enabled = anchor.page < pages.size) { Text("下一页") }
-            }
-            if (source != null && pages.size == 1) {
-                TextButton({
+                if (source != null && pages.size == 1) PdfWidthButton(crops.containsKey(anchor.page)) {
                     val page = anchor.page
                     anchor = currentAnchor()
                     if (crops.containsKey(page)) crops = crops - page
@@ -416,8 +424,27 @@ internal fun SeriesPdf(chapter: SeriesChapter, asset: SeriesAsset, progress: Ser
                             error = controller.mediaError(failure, "无法计算讲义内容宽度")
                         }
                     }
-                }, Modifier.align(Alignment.End)) { Text(if (crops.containsKey(anchor.page)) "适应整页宽度" else "内容宽度") }
+                }
             }
+        }
+    }
+}
+
+@Composable
+private fun PdfWidthButton(contentWidth: Boolean, onClick: () -> Unit) {
+    IconButton(onClick) {
+        val color = if (contentWidth) MaterialTheme.colorScheme.primary else LocalContentColor.current
+        val label = if (contentWidth) "适应整页宽度" else "适应内容宽度"
+        Canvas(Modifier.size(23.dp).semantics { contentDescription = label }) {
+            val u = size.width / 24
+            val stroke = u * 1.65f
+            drawLine(color, Offset(3*u, 5*u), Offset(3*u, 19*u), stroke)
+            drawLine(color, Offset(21*u, 5*u), Offset(21*u, 19*u), stroke)
+            drawLine(color, Offset(7*u, 12*u), Offset(17*u, 12*u), stroke)
+            drawLine(color, Offset(7*u, 12*u), Offset(10*u, 9*u), stroke)
+            drawLine(color, Offset(7*u, 12*u), Offset(10*u, 15*u), stroke)
+            drawLine(color, Offset(17*u, 12*u), Offset(14*u, 9*u), stroke)
+            drawLine(color, Offset(17*u, 12*u), Offset(14*u, 15*u), stroke)
         }
     }
 }
