@@ -7,10 +7,13 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
@@ -186,6 +189,7 @@ private fun SeriesDirectory(state: SeriesState, audioState: SeriesAudioState, co
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SeriesLesson(chapter: SeriesChapter, state: SeriesState, audioState: SeriesAudioState,
                           controller: SeriesController, audio: SeriesAudio) {
@@ -195,6 +199,7 @@ internal fun SeriesLesson(chapter: SeriesChapter, state: SeriesState, audioState
     }
     BackHandler(onBack = returnToDirectory)
     var toolsVisible by rememberSaveable(chapter.id) { mutableStateOf(true) }
+    var reviewingProgress by rememberSaveable(chapter.id) { mutableStateOf(false) }
     val pdf = chapter.pdf?.takeIf { it.available }
     val sources = chapter.available.filter { it.direct != null }
     var mediaRevision by remember(chapter.id) { mutableIntStateOf(0) }
@@ -212,7 +217,7 @@ internal fun SeriesLesson(chapter: SeriesChapter, state: SeriesState, audioState
             }
         }
         val audioChapter = chapter.takeIf { it.audio?.available == true }
-        val player = audioState.chapter?.takeIf { audioState.playing } ?: audioChapter
+        val player = audioState.chapter ?: audioChapter
         if (pdf != null && !pdfLoginRequired) {
             key(mediaRevision) {
                 SeriesPdf(chapter, pdf, state.progress[pdf.key] ?: pdf.progress, controller, Modifier.weight(1f),
@@ -235,30 +240,31 @@ internal fun SeriesLesson(chapter: SeriesChapter, state: SeriesState, audioState
                 if (player?.id != chapter.id) Button({ audio.play(chapter) }, Modifier.padding(top = 18.dp)) { Text("播放本讲") }
             }
         }
-        val activeConflicts = (chapter.available + listOfNotNull(audioState.chapter?.audio)).distinctBy { it.key }
+        val activeConflicts = chapter.available
             .mapNotNull { asset -> state.conflicts[asset.key]?.let { asset to it } }
-        for ((asset, conflict) in activeConflicts) {
-            val format: (SeriesProgress) -> String = if (asset.kind == SeriesKind.PDF) { progress ->
-                if (progress.position < 1) "未开始" else "第 ${progress.position.toInt()} 页 · ${((progress.pageOffset ?: 0.0) * 100).toInt()}%"
-            } else { progress -> seriesTimestamp(progress.position) }
-            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
-                Text(if (conflict.fileChanged) "原文件已替换，本机位置属于旧版本"
-                    else "本机 ${format(conflict.local)} · 云端 ${conflict.cloud?.let(format) ?: "待获取"}",
-                    style = MaterialTheme.typography.bodySmall)
-                Row {
-                    if (!conflict.fileChanged && conflict.cloud != null) TextButton({
-                        controller.resolveConflict(asset, keepLocal = true)
-                    }) { Text("使用本机位置") }
-                    if (conflict.cloud != null) TextButton({
-                        if (controller.resolveConflict(asset, keepLocal = false) != null) {
-                            if (asset.kind == SeriesKind.PDF) mediaRevision++ else audio.adoptCloud(asset)
+        if (toolsVisible && activeConflicts.isNotEmpty()) {
+            TextButton({ reviewingProgress = true }, Modifier.padding(horizontal = 12.dp)) {
+                Text("核对进度（${activeConflicts.size}）")
+            }
+        }
+        if (reviewingProgress && activeConflicts.isNotEmpty()) {
+            ModalBottomSheet(onDismissRequest = { reviewingProgress = false }) {
+                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for ((asset, conflict) in activeConflicts) {
+                        SeriesProgressChoice(asset.kind, conflict, controller::retrySync) { keepLocal ->
+                            if (controller.resolveConflict(asset, keepLocal) == null) return@SeriesProgressChoice
+                            if (!keepLocal) {
+                                if (asset.kind == SeriesKind.PDF) mediaRevision++ else audio.adoptCloud(asset)
+                            }
+                            if (activeConflicts.size == 1) reviewingProgress = false
                         }
-                    }) { Text("使用云端位置") }
-                    else TextButton(controller::retrySync) { Text("重试同步") }
+                    }
+                    Spacer(Modifier.height(12.dp))
                 }
             }
         }
-        state.syncError?.takeIf { activeConflicts.isEmpty() }?.let { error ->
+        state.syncError?.takeIf { toolsVisible && state.conflicts.isEmpty() }?.let { error ->
             Row(Modifier.fillMaxWidth().padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(error, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                 TextButton(controller::retrySync) { Text("重试同步") }
@@ -266,6 +272,25 @@ internal fun SeriesLesson(chapter: SeriesChapter, state: SeriesState, audioState
         }
         if (toolsVisible && sources.isNotEmpty()) SeriesDirectActions(sources, controller, mediaRevision) { mediaRevision++ }
         if (toolsVisible && player != null) SeriesAudioBar(player, audioState, state, controller, audio, audioChapter)
+    }
+}
+
+@Composable
+private fun SeriesProgressChoice(kind: SeriesKind, conflict: SeriesConflict, retry: () -> Unit,
+                                 select: (Boolean) -> Unit) {
+    val format: (SeriesProgress) -> String = if (kind == SeriesKind.PDF) { progress ->
+        if (progress.position < 1) "未开始" else "第 ${progress.position.toInt()} 页 · ${((progress.pageOffset ?: 0.0) * 100).toInt()}%"
+    } else { progress -> seriesTimestamp(progress.position) }
+    Column(Modifier.fillMaxWidth()) {
+        Text(if (kind == SeriesKind.PDF) "讲义进度" else "音频进度", style = MaterialTheme.typography.titleSmall)
+        Text(if (conflict.fileChanged) "原文件已替换，本机位置属于旧版本"
+            else "本机 ${format(conflict.local)} · 云端 ${conflict.cloud?.let(format) ?: "待获取"}",
+            style = MaterialTheme.typography.bodySmall)
+        Row {
+            if (!conflict.fileChanged && conflict.cloud != null) TextButton({ select(true) }) { Text("使用本机位置") }
+            if (conflict.cloud != null) TextButton({ select(false) }) { Text("使用云端位置") }
+            else TextButton(retry) { Text("重试同步") }
+        }
     }
 }
 
@@ -399,6 +424,9 @@ internal fun SeriesAudioBar(chapter: SeriesChapter, playback: SeriesAudioState, 
                         })
                 }
             }
+            if (isCurrent) {
+                IconButton({ audio.stop(); expanded = false }) { Icon(Icons.Default.Close, "停止播放") }
+            }
         }
     }
     if (expanded) {
@@ -409,7 +437,7 @@ internal fun SeriesAudioBar(chapter: SeriesChapter, playback: SeriesAudioState, 
             }
         }
         ModalBottomSheet(onDismissRequest = { expanded = false }) {
-            Column(Modifier.fillMaxWidth().padding(start = 22.dp, end = 22.dp, bottom = 24.dp),
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 22.dp, end = 22.dp, bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(chapter.title, style = MaterialTheme.typography.titleLarge)
                 Slider(value = slider ?: if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f,
@@ -429,6 +457,11 @@ internal fun SeriesAudioBar(chapter: SeriesChapter, playback: SeriesAudioState, 
                     else -> null
                 }
                 seekStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                val asset = chapter.audio
+                val conflict = asset?.let { state.conflicts[it.key] }
+                if (asset != null && conflict != null) SeriesProgressChoice(SeriesKind.AUDIO, conflict, controller::retrySync) {
+                    if (controller.resolveConflict(asset, it) != null && !it) audio.adoptCloud(asset)
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                     TextButton({ audio.seek(position - 15_000) }, enabled = playback.seekable) { Text("快退 15 秒") }
                     Button({ audio.toggle(chapter) }) { Text(if (isCurrent && playback.playing) "暂停" else "播放") }
@@ -449,6 +482,7 @@ internal fun SeriesAudioBar(chapter: SeriesChapter, playback: SeriesAudioState, 
                     audio.play(currentLesson)
                     expanded = false
                 }) { Text("播放本讲") }
+                if (isCurrent) TextButton({ audio.stop(); expanded = false }) { Text("停止播放") }
             }
         }
     }

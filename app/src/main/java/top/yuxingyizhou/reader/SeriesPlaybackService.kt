@@ -19,7 +19,7 @@ import kotlinx.coroutines.cancel
 internal class SeriesPlaybackService : MediaSessionService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var player: ExoPlayer
-    private lateinit var session: MediaSession
+    private var session: MediaSession? = null
     private lateinit var playback: SeriesPlayback
 
     internal inner class Commands : Binder() {
@@ -38,22 +38,39 @@ internal class SeriesPlaybackService : MediaSessionService() {
             setHandleAudioBecomingNoisy(true)
             setWakeMode(C.WAKE_MODE_NETWORK)
         }
-        playback = SeriesPlayback(player, scope)
+        playback = SeriesPlayback(player, scope, ::startSession, ::stopSession)
+    }
+
+    private fun startSession() {
+        if (session != null) return
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE)
-        session = MediaSession.Builder(this, player).setSessionActivity(open).build()
+        session = MediaSession.Builder(this, player).setSessionActivity(open).build().also(::addSession)
+    }
+
+    private fun stopSession() {
+        val active = session
+        session = null
+        if (active != null) {
+            removeSession(active)
+            active.release()
+        }
+        stopSelf()
     }
 
     override fun onBind(intent: Intent?): IBinder? =
         if (intent?.action == READER_ACTION) Commands() else super.onBind(intent)
 
-    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession = session
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        playback.clear()
+    }
 
     override fun onDestroy() {
         if (live === this) live = null
         playback.clear()
         player.release()
-        session.release()
         scope.cancel()
         super.onDestroy()
     }
@@ -63,10 +80,7 @@ internal class SeriesPlaybackService : MediaSessionService() {
         private var live: SeriesPlaybackService? = null
 
         fun revoke(owner: String) {
-            live?.takeIf { it.playback.owner == owner }?.let {
-                it.playback.clear()
-                it.stopSelf()
-            }
+            live?.takeIf { it.playback.owner == owner }?.playback?.clear()
         }
     }
 }

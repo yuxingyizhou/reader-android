@@ -7,14 +7,18 @@ import androidx.media3.extractor.mp3.Mp3Extractor
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.util.concurrent.TimeUnit
 
 private const val SAMPLE_BYTES = 16 * 1024
 
 internal fun seriesMp3Flags(api: SeriesApi, asset: SeriesAsset, file: File?): Int {
     val estimate = try {
         if (file == null) {
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
             hasConstantMp3Rate(asset.bytes) { offset, count ->
-                api.rangedResponse(api.range(asset, offset, offset + count - 1), asset, offset, offset + count - 1)
+                val call = api.range(asset, offset, offset + count - 1)
+                call.timeout().deadlineNanoTime(deadline)
+                api.rangedResponse(call, asset, offset, offset + count - 1)
                     .use { response -> checkNotNull(response.body).bytes() }
             }
         } else {

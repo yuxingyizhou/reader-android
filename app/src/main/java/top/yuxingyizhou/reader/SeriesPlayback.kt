@@ -3,6 +3,7 @@
 package top.yuxingyizhou.reader
 
 import android.net.Uri
+import android.os.SystemClock
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -25,7 +26,8 @@ import java.io.EOFException
 import java.io.InputStream
 import kotlin.math.abs
 
-internal class SeriesPlayback(private val player: ExoPlayer, private val scope: CoroutineScope) {
+internal class SeriesPlayback(private val player: ExoPlayer, private val scope: CoroutineScope,
+                              private val startSession: () -> Unit, private val stopSession: () -> Unit) {
     private val mutable = MutableStateFlow(SeriesAudioState())
     val state = mutable.asStateFlow()
     private var controller: SeriesController? = null
@@ -34,6 +36,7 @@ internal class SeriesPlayback(private val player: ExoPlayer, private val scope: 
     private var ready = false
     private var ended = false
     private var resumeAt = 0L
+    private var bufferingSince: Long? = null
 
     val owner get() = controller?.owner
 
@@ -43,11 +46,18 @@ internal class SeriesPlayback(private val player: ExoPlayer, private val scope: 
                 if (player.playbackState == Player.STATE_READY && !ready) {
                     ready = true
                     if (resumeAt > 0 && !player.isCurrentMediaItemSeekable) {
-                        player.pause()
-                        mutable.value = mutable.value.copy(error = "此音频无法定位到上次的位置")
+                        fail("此音频无法定位到上次的位置")
+                        return
                     }
                 }
-                if (player.playbackState == Player.STATE_ENDED && ready && !ended && mutable.value.error == null) {
+                val current = mutable.value
+                if (player.playbackState == Player.STATE_ENDED && !ended && current.error == null &&
+                    current.chapter != null && current.chapter.id == player.currentMediaItem?.mediaId) {
+                    if (!ready && player.duration <= 0) {
+                        fail("音频没有可播放的内容")
+                        return
+                    }
+                    ready = true
                     ended = true
                     checkpoint(completed = true)
                     val next = nextChapter()
@@ -55,7 +65,9 @@ internal class SeriesPlayback(private val player: ExoPlayer, private val scope: 
                         load(next, restart = false)
                         return
                     }
-                    player.pause()
+                    ready = false
+                    clear()
+                    return
                 }
                 refresh()
             }
@@ -65,12 +77,9 @@ internal class SeriesPlayback(private val player: ExoPlayer, private val scope: 
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                checkpoint()
-                player.pause()
                 val cause = generateSequence<Throwable>(error) { it.cause }.filterIsInstance<ApiFailure>().firstOrNull()
                 val message = if (cause != null) controller?.mediaError(cause, "音频加载失败，请重试") else null
-                mutable.value = mutable.value.copy(playing = false, loading = false, seekable = false,
-                    error = message ?: "音频加载失败，请重试")
+                fail(message ?: "音频加载失败，请重试")
             }
         })
         scope.launch {
@@ -130,13 +139,26 @@ internal class SeriesPlayback(private val player: ExoPlayer, private val scope: 
 
     fun clear() {
         checkpoint()
-        ready = false
-        ended = false
-        player.pause()
-        player.clearMediaItems()
         controller = null
         directory = null
         mutable.value = SeriesAudioState()
+        releaseMedia()
+    }
+
+    private fun fail(message: String) {
+        checkpoint()
+        mutable.value = mutable.value.copy(playing = false, loading = false, seekable = false, error = message)
+        releaseMedia()
+    }
+
+    private fun releaseMedia() {
+        ready = false
+        ended = false
+        bufferingSince = null
+        player.pause()
+        player.stop()
+        player.clearMediaItems()
+        stopSession()
     }
 
     private fun nextChapter(): SeriesChapter? {
@@ -154,6 +176,7 @@ internal class SeriesPlayback(private val player: ExoPlayer, private val scope: 
         resumeAt = if (progress.complete || restart) 0L else (progress.position * 1000).toLong()
         ready = false
         ended = false
+        bufferingSince = null
         lastSaved = resumeAt
         mutable.value = SeriesAudioState(chapter = chapter, position = resumeAt, loading = true, speed = player.playbackParameters.speed)
         val file = source.api.direct.file(asset)
@@ -168,6 +191,7 @@ internal class SeriesPlayback(private val player: ExoPlayer, private val scope: 
             if (file == null) SeriesAudioSource(source.api, asset, uri) else FileDataSource()
         }, extractors)
             .createMediaSource(item)
+        startSession()
         player.setMediaSource(media, resumeAt)
         player.prepare()
         player.play()
@@ -176,13 +200,24 @@ internal class SeriesPlayback(private val player: ExoPlayer, private val scope: 
     private fun refresh() {
         val old = mutable.value
         if (old.chapter == null) return
+        val loading = player.playbackState == Player.STATE_BUFFERING && old.error == null
+        if (loading && player.playWhenReady) {
+            val now = SystemClock.elapsedRealtime()
+            val started = bufferingSince ?: now.also { bufferingSince = it }
+            if (now - started >= BUFFER_TIMEOUT_MS) {
+                fail("音频缓冲超时，请重试")
+                return
+            }
+        } else bufferingSince = null
         val duration = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: old.duration
         mutable.value = old.copy(position = if (ready) player.currentPosition.coerceAtLeast(0) else old.position,
             duration = duration, playing = player.playWhenReady && player.playbackState != Player.STATE_ENDED && old.error == null,
-            loading = player.playbackState == Player.STATE_BUFFERING && old.error == null,
+            loading = loading,
             seekable = ready && player.isCurrentMediaItemSeekable && duration > 0 && old.error == null,
             speed = player.playbackParameters.speed)
     }
+
+    private companion object { const val BUFFER_TIMEOUT_MS = 25_000L }
 }
 
 private class SeriesAudioSource(private val api: SeriesApi, private val asset: SeriesAsset,

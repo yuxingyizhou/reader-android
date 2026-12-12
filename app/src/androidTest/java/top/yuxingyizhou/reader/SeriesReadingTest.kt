@@ -30,6 +30,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
@@ -220,7 +221,7 @@ class SeriesReadingTest {
 
     @Test
     fun keepsOnePlaybackSessionAcrossScreenOffAndContinuesToNextAudio() {
-        val server = SeriesFixture(firstDuration = 6)
+        val server = SeriesFixture(firstDuration = 6, nextDuration = 6)
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
             activity.onActivity { host ->
                 host.setContent {
@@ -239,6 +240,7 @@ class SeriesReadingTest {
             tap(By.text("测试专栏"))
             tap(By.desc("播放 PDF 与音频"))
             waitFor(By.desc("暂停音频"))
+            assertReaderMediaSession(present = true)
             try {
                 device.sleep()
                 val deadline = android.os.SystemClock.elapsedRealtime() + 18_000
@@ -251,6 +253,62 @@ class SeriesReadingTest {
                 device.wakeUp()
                 device.pressMenu()
             }
+            assertTrue("The mini player must close when the entire queue ends",
+                device.wait(Until.gone(By.desc("打开音频时间轴")), 14_000))
+            assertReaderMediaSession(present = false)
+            assertTrue(server.position(server.second, "audio") >= 5.0)
+            tap(By.desc("播放 PDF 与音频"))
+            tap(By.desc("停止播放"))
+            assertTrue(device.wait(Until.gone(By.desc("打开音频时间轴")), 5_000))
+            assertReaderMediaSession(present = false)
+            tap(By.desc("播放 PDF 与音频"))
+            waitFor(By.desc("暂停音频"))
+            waitFor(By.desc("音频进度").enabled(true))
+            assertReaderMediaSession(present = true)
+            activity.onActivity { it.finishAndRemoveTask() }
+            assertReaderMediaSession(present = false)
+        }
+    }
+
+    @Test
+    fun retriesSlowHandoutAndKeepsProgressChoicesOffThePage() {
+        val server = SeriesFixture(longPage = true)
+        val owner = UUID.randomUUID().toString()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        server.updatePdfFromWeb(0.0)
+        server.updateAudioFromWeb()
+        server.timeoutPdf = true
+        context.getSharedPreferences("series-progress", 0).edit()
+            .putString("$owner:pending:${server.first}:pdf",
+                """{"position":1,"pageOffset":0.11,"complete":false,"revision":0,"fileVersion":0}""")
+            .putString("$owner:pending:${server.first}:audio",
+                """{"position":9,"complete":false,"revision":0,"fileVersion":0}""")
+            .apply()
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            activity.onActivity { host ->
+                host.setContent {
+                    val scope = rememberCoroutineScope()
+                    val controller = remember { SeriesController(context, owner, server.api, scope) {} }
+                    val audio = remember { SeriesAudio(context, controller, scope) }
+                    val state by controller.state.collectAsStateWithLifecycle()
+                    val playback by audio.state.collectAsStateWithLifecycle()
+                    LaunchedEffect(Unit) { controller.directory(server.series, server.first) }
+                    DisposableEffect(Unit) { onDispose { audio.close() } }
+                    MaterialTheme {
+                        state.lesson?.let { SeriesLesson(it, state, playback, controller, audio) }
+                    }
+                }
+            }
+            waitFor(By.text("讲义加载超时，请重试"))
+            assertTrue("PDF range must have a deadline", server.pdfHasDeadline)
+            assertFalse(device.hasObject(By.text("使用本机位置")))
+            tap(By.text("核对进度（2）"))
+            waitFor(By.text("讲义进度"))
+            waitFor(By.text("音频进度"))
+            device.pressBack()
+            server.timeoutPdf = false
+            tap(By.text("重新加载讲义"))
+            waitFor(By.desc("讲义第 1 页"))
         }
     }
 
@@ -344,6 +402,18 @@ class SeriesReadingTest {
         }
     }
 
+    private fun assertReaderMediaSession(present: Boolean) {
+        val packageName = InstrumentationRegistry.getInstrumentation().targetContext.packageName
+        val deadline = android.os.SystemClock.elapsedRealtime() + 5_000
+        do {
+            val session = device.executeShellCommand("dumpsys media_session").lineSequence()
+                .any { it.trim() == "package=$packageName" }
+            if (session == present) return
+            android.os.SystemClock.sleep(150)
+        } while (android.os.SystemClock.elapsedRealtime() < deadline)
+        fail("Expected Reader system media session presence: $present")
+    }
+
     private fun waitFor(selector: BySelector) {
         assertTrue("Missing $selector", device.wait(Until.hasObject(selector), 20_000))
     }
@@ -382,14 +452,16 @@ class SeriesReadingTest {
     }
 }
 
-private class SeriesFixture(firstDuration: Int = 60, private val longPage: Boolean = false,
+private class SeriesFixture(firstDuration: Int = 60, nextDuration: Int = 60, private val longPage: Boolean = false,
                             private val direct: Boolean = false, private val actualAudio: ByteArray? = null) {
     val first = "b".repeat(32)
     val second = "c".repeat(32)
     val series = "a".repeat(32)
     private val pdf = samplePdf()
     private val audio = actualAudio ?: sampleAudio(firstDuration)
-    private val nextAudio = sampleAudio(60)
+    private val nextAudio = sampleAudio(nextDuration)
+    @Volatile var timeoutPdf = false
+    @Volatile var pdfHasDeadline = false
     private val progress = ConcurrentHashMap<String, JSONObject>()
     val ranges = ConcurrentLinkedQueue<String>()
 
@@ -399,6 +471,9 @@ private class SeriesFixture(firstDuration: Int = 60, private val longPage: Boole
         progress["$first/pdf"] = JSONObject().put("position", 1).put("pageOffset", offset)
             .put("complete", false).put("revision", 1)
     }
+    fun updateAudioFromWeb() {
+        progress["$first/audio"] = JSONObject().put("position", 2).put("complete", false).put("revision", 1)
+    }
 
     val api = ReaderApi(transport = OkHttpClient.Builder().addInterceptor { chain ->
         val request = chain.request()
@@ -406,6 +481,10 @@ private class SeriesFixture(firstDuration: Int = 60, private val longPage: Boole
         val response = Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
         if (path.contains("/media/")) {
             val kind = path.substringAfterLast('/')
+            if (kind == "pdf" && timeoutPdf) {
+                pdfHasDeadline = chain.call().timeout().hasDeadline()
+                throw SocketTimeoutException()
+            }
             val isNext = path.contains(second)
             val content = if (kind == "pdf") pdf else if (isNext) nextAudio else audio
             val range = checkNotNull(request.header("Range"))

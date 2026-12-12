@@ -53,12 +53,15 @@ import kotlinx.coroutines.withContext
 import okhttp3.Call
 import java.io.Closeable
 import java.io.EOFException
+import java.io.InterruptedIOException
+import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
 
 private class PdfRange(private val api: SeriesApi, private val asset: SeriesAsset) : ProxyFileDescriptorCallback() {
     private val blocks = LinkedHashMap<Long, ByteArray>(9, .75f, true)
+    @Volatile private var openingDeadline: Long? = System.nanoTime() + TimeUnit.SECONDS.toNanos(25)
     @Volatile private var active: Call? = null
     @Volatile private var closed = false
     @Volatile var failure: Exception? = null
@@ -69,6 +72,7 @@ private class PdfRange(private val api: SeriesApi, private val asset: SeriesAsse
     override fun onRead(offset: Long, size: Int, data: ByteArray): Int {
         var written = 0
         try {
+            failure?.let { throw it }
             while (written < size && offset + written < asset.bytes) {
                 val cursor = offset + written
                 val start = cursor / BLOCK * BLOCK
@@ -90,7 +94,10 @@ private class PdfRange(private val api: SeriesApi, private val asset: SeriesAsse
 
     private fun readBlock(start: Long): ByteArray {
         val end = min(start + BLOCK, asset.bytes) - 1
-        val call = api.range(asset, start, end)
+        val rangeDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(12)
+        val call = api.range(asset, start, end).apply {
+            timeout().deadlineNanoTime(minOf(rangeDeadline, openingDeadline ?: rangeDeadline))
+        }
         active = call
         try {
             if (closed) call.cancel()
@@ -104,6 +111,7 @@ private class PdfRange(private val api: SeriesApi, private val asset: SeriesAsse
         }
     }
 
+    fun opened() { openingDeadline = null }
     fun cancel() { closed = true; active?.cancel() }
     override fun onRelease() { cancel(); blocks.clear() }
 
@@ -137,8 +145,17 @@ private fun pdfTiles(pages: List<PdfPageSize>, viewport: Int, zoom: Float, crops
 private class SeriesPdfDocument(private val renderer: PdfRenderer, private val thread: HandlerThread? = null,
                                 private val callback: PdfRange? = null) : Closeable {
     @Synchronized
-    fun pageSizes() = (0 until renderer.pageCount).map { index ->
-        renderer.openPage(index).use { PdfPageSize(it.width, it.height) }
+    fun pageSizes(): List<PdfPageSize> {
+        try {
+            val sizes = (0 until renderer.pageCount).map { index ->
+                renderer.openPage(index).use { PdfPageSize(it.width, it.height) }
+            }
+            callback?.failure?.let { throw it }
+            callback?.opened()
+            return sizes
+        } catch (error: Exception) {
+            throw callback?.failure ?: error
+        }
     }
 
     @Synchronized
@@ -156,6 +173,7 @@ private class SeriesPdfDocument(private val renderer: PdfRenderer, private val t
                 }
                 try {
                     source.render(bitmap, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    callback?.failure?.let { throw it }
                 } catch (error: Exception) {
                     bitmap.recycle()
                     throw error
@@ -286,9 +304,10 @@ internal fun SeriesPdf(chapter: SeriesChapter, asset: SeriesAsset, progress: Ser
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            error = controller.mediaError(failure, "讲义暂时无法打开")
+            error = controller.mediaError(failure, if (failure is InterruptedIOException) "讲义加载超时，请重试"
+                else "讲义暂时无法打开")
         } finally {
-            document = null
+            if (document === opened) document = null
             opened?.cancel()
             withContext(Dispatchers.IO + NonCancellable) { opened?.close() }
         }
@@ -371,7 +390,13 @@ internal fun SeriesPdf(chapter: SeriesChapter, asset: SeriesAsset, progress: Ser
                     Text(checkNotNull(error))
                     TextButton({ retry++ }) { Text("重新加载讲义") }
                 }
-                source == null || tiles.isEmpty() -> CircularProgressIndicator()
+                source == null || tiles.isEmpty() -> Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    CircularProgressIndicator()
+                    Text("正在加载讲义", style = MaterialTheme.typography.bodySmall)
+                }
                 else -> LazyColumn(state = list, modifier = Modifier.fillMaxSize()) {
                     items(tiles.size) { index ->
                         val tile = tiles[index]
@@ -384,7 +409,8 @@ internal fun SeriesPdf(chapter: SeriesChapter, asset: SeriesAsset, progress: Ser
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
                             } catch (failure: Exception) {
-                                error = controller.mediaError(failure, "此页暂时无法显示")
+                                error = controller.mediaError(failure, if (failure is InterruptedIOException) "讲义加载超时，请重试"
+                                    else "此页暂时无法显示")
                             }
                         }
                         Box(Modifier.fillMaxWidth().height(with(density) { tile.height.toDp() })
