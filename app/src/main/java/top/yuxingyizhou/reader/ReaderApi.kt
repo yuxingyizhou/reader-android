@@ -30,9 +30,9 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlinx.coroutines.suspendCancellableCoroutine
 
-internal const val ORIGIN = "https://read.yuxingyizhou.top"
+internal const val ORIGIN = "https://reader.invalid"
 internal const val EPUB_LIMIT = 30L * 1024 * 1024
-private val home = ORIGIN.toHttpUrl()
+
 
 internal fun JSONObject.stringOrNull(name: String): String? =
     if (isNull(name)) null else getString(name).takeIf(String::isNotBlank)
@@ -46,7 +46,7 @@ internal class AccountVault(context: Context) {
     private val alias = "reader.account.aes"
 
     @Synchronized
-    fun read(): Pair<Account, List<Cookie>>? {
+    fun read(server: Server? = null): Pair<Account, List<Cookie>>? {
         return try {
             val encoded = storage.getString("sealed", null) ?: return null
             val bytes = Base64.decode(encoded, Base64.NO_WRAP)
@@ -55,6 +55,8 @@ internal class AccountVault(context: Context) {
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
             val record = JSONObject(cipher.doFinal(bytes, 12, bytes.size - 12).decodeToString())
             val account = Account(record.getString("id"), record.getString("email"), record.getLong("expires"))
+            if (record.optString("origin") != server?.origin.orEmpty() || record.optString("instance") != server?.instance.orEmpty()) return null
+            val home = (server?.origin ?: ORIGIN).toHttpUrl()
             val cookies = record.getJSONArray("cookies")
             val active = List(cookies.length()) { Cookie.parse(home, cookies.getString(it)) }
                 .filterNotNull().filter { it.expiresAt > System.currentTimeMillis() }
@@ -69,7 +71,7 @@ internal class AccountVault(context: Context) {
     }
 
     @Synchronized
-    fun save(account: Account, cookies: List<Cookie>) {
+    fun save(account: Account, cookies: List<Cookie>, server: Server? = null) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         val key = keyStore().getKey(alias, null) as? SecretKey
             ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
@@ -79,7 +81,7 @@ internal class AccountVault(context: Context) {
                 generateKey()
             }
         val record = JSONObject().put("id", account.id).put("email", account.email)
-            .put("expires", account.expires)
+            .put("expires", account.expires).put("origin", server?.origin).put("instance", server?.instance)
             .put("cookies", JSONArray(cookies.map(Cookie::toString)))
         cipher.init(Cipher.ENCRYPT_MODE, key)
         val encoded = Base64.encodeToString(cipher.iv + cipher.doFinal(record.toString().encodeToByteArray()), Base64.NO_WRAP)
@@ -94,13 +96,13 @@ internal class AccountVault(context: Context) {
     private fun keyStore() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
 }
 
-internal class AccountCookies(initial: List<Cookie>) : CookieJar {
+internal class AccountCookies(initial: List<Cookie>, private val home: HttpUrl = ORIGIN.toHttpUrl()) : CookieJar {
     private var cookies = initial
 
     @Synchronized
     override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
         if (url.scheme != home.scheme || url.host != home.host || url.port != home.port) return
-        val allowed = cookies.filter { it.domain == home.host && it.secure && it.httpOnly }
+        val allowed = cookies.filter { it.domain == home.host && it.secure == home.isHttps && it.httpOnly }
         this.cookies = (allowed + this.cookies).distinctBy { Triple(it.name, it.domain, it.path) }
             .filter { it.expiresAt > System.currentTimeMillis() }
     }
@@ -124,14 +126,34 @@ internal data class RemoteReadingProgress(val bookId: String, val hash: String, 
                                           val author: String = "", val coverUrl: String? = null,
                                           val privateCoverUrl: String? = null)
 
-internal class ReaderApi(initial: List<Cookie> = emptyList(), transport: OkHttpClient.Builder = OkHttpClient.Builder()) {
-    private val cookies = AccountCookies(initial)
-    private val client = transport.cookieJar(cookies)
+internal class ReaderApi(initial: List<Cookie> = emptyList(), transport: OkHttpClient.Builder = OkHttpClient.Builder(),
+                         val server: Server? = null) {
+    val origin = server?.origin ?: ORIGIN
+    private val home = origin.toHttpUrl()
+    private val cookies = AccountCookies(initial, home)
+    @Volatile private var checkedAt = 0L
+    @Volatile private var closed = false
+    fun close() { closed = true; client.dispatcher.cancelAll() }
+
+    @Synchronized private fun checkServer(writing: Boolean) {
+        if (closed) throw IOException("已退出登录")
+        val endpoint = server ?: return
+        if (writing || checkedAt == 0L || System.nanoTime() - checkedAt > 30_000_000_000L) {
+            if (discover(origin).instance != endpoint.instance) throw ApiFailure(401, "INSTANCE_CHANGED")
+            checkedAt = System.nanoTime()
+        }
+    }
+    private val client = transport.cookieJar(cookies).addInterceptor { chain ->
+            checkServer(chain.request().method == "PUT" && chain.request().url.encodedPath.endsWith("/progress"))
+            chain.proceed(chain.request())
+        }
         .followRedirects(false).followSslRedirects(false)
         .connectTimeout(12, TimeUnit.SECONDS).callTimeout(55, TimeUnit.SECONDS)
         .build()
     private val jsonType = "application/json; charset=utf-8".toMediaType()
 
+    var lastReading = emptyList<RemoteReadingProgress>()
+    var lastActivity: Map<String, Int>? = null
     fun cookies() = cookies.snapshot()
 
     fun signIn(email: String, password: String) {
@@ -147,7 +169,7 @@ internal class ReaderApi(initial: List<Cookie> = emptyList(), transport: OkHttpC
         val user = data.getJSONObject("user")
         if (user.optBoolean("isAnonymous")) return null
         val expiration = Instant.parse(data.getString("expiresAt")).toEpochMilli()
-        return Account(user.getString("id"), user.getString("email"), expiration)
+        return Account(server?.owner(user.getString("id")) ?: user.getString("id"), user.getString("email"), expiration)
             .takeIf { it.expires > System.currentTimeMillis() }
     }
 
@@ -162,8 +184,18 @@ internal class ReaderApi(initial: List<Cookie> = emptyList(), transport: OkHttpC
         }, data.optInt("pages", 1))
     }
 
-    fun readingDays(): Map<String, Int> = rpc("reading_summary", JSONObject())
-        .getJSONArray("days").objects().associate { it.getString("day") to it.getInt("seconds").coerceAtLeast(0) }
+    fun readingDays(): Map<String, Int> {
+        val summary = try {
+            rpc("reading_summary", JSONObject())
+        } catch (failure: ApiFailure) {
+            if (failure.code != "PROFILE_REQUIRED") throw failure
+            rpc("bootstrap_profile", JSONObject())
+            rpc("reading_summary", JSONObject())
+        }
+        return summary.getJSONArray("days").objects().associate {
+            it.getString("day") to it.getInt("seconds").coerceAtLeast(0)
+        }
+    }
 
     fun recentReading(): List<RemoteReadingProgress> = buildList {
         var cursor: String? = null
@@ -241,7 +273,7 @@ internal class ReaderApi(initial: List<Cookie> = emptyList(), transport: OkHttpC
         if (reserved.optBoolean("existing")) return
         val id = reserved.getString("id")
         try {
-            execute(request("/api/reader/uploads/$id/body", query).header("Origin", ORIGIN)
+            execute(request("/api/reader/uploads/$id/body", query).header("Origin", origin)
                 .put(file.asRequestBody("application/epub+zip".toMediaType())).build(),
                 180).close()
         } catch (error: IOException) {
@@ -272,7 +304,7 @@ internal class ReaderApi(initial: List<Cookie> = emptyList(), transport: OkHttpC
     internal fun json(path: String, body: JSONObject? = null, query: Map<String, String> = emptyMap(),
                       method: String = if (body == null) "GET" else "POST"): Any {
         val builder = request(path, query)
-        if (body != null) builder.header("Origin", ORIGIN).method(method, body.toString().toRequestBody(jsonType))
+        if (body != null) builder.header("Origin", origin).method(method, body.toString().toRequestBody(jsonType))
         return execute(builder.build()).use { response ->
             JSONTokener(response.body?.string() ?: throw IOException("响应为空")).nextValue()
         }

@@ -212,6 +212,12 @@ internal fun LibrarySearch(query: String, change: (String) -> Unit, books: List<
 internal fun ReaderSettings(account: Account, busy: Boolean, downloads: () -> Unit, importBook: () -> Unit,
                             rss: () -> Unit, signOut: () -> Unit) {
     val palette = MaterialTheme.colorScheme
+    val context = LocalContext.current
+    val settings = remember { context.getSharedPreferences("series-style", 0) }
+    var speed by remember { mutableFloatStateOf(settings.getFloat("speed", 1f)) }
+    var zoom by remember { mutableFloatStateOf(settings.getFloat("zoom", 1f)) }
+    var width by remember { mutableStateOf(settings.getBoolean("crop", false)) }
+    var night by remember { mutableStateOf(settings.getBoolean("night", false)) }
     var defaults by rememberSaveable { mutableStateOf<Boolean?>(null) }
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
         PageTitle("设置", Modifier.padding(top = 20.dp, bottom = 15.dp))
@@ -222,7 +228,7 @@ internal fun ReaderSettings(account: Account, busy: Boolean, downloads: () -> Un
                         color = palette.onSecondaryContainer)
                 }
                 Column(Modifier.weight(1f).padding(start = 13.dp)) {
-                    Text("Reader 账户", fontWeight = FontWeight.SemiBold)
+                    Text(context.getSharedPreferences("reader-site", 0).getString("origin", null) ?: "Reader 账户", fontWeight = FontWeight.SemiBold)
                     Text(account.email, color = palette.onSurfaceVariant, fontSize = 13.sp,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
@@ -231,12 +237,33 @@ internal fun ReaderSettings(account: Account, busy: Boolean, downloads: () -> Un
             TextButton(onClick = signOut, enabled = !busy, modifier = Modifier.padding(start = 8.dp)) {
                 Text("退出登录")
             }
+            Text("切换服务器请先退出，本站离线资料会保留", Modifier.padding(12.dp), fontSize = 12.sp)
+
         }
         SettingsHeading("阅读偏好")
         SectionCard {
             SettingRow("图书排版", "字号、行距、纸色与翻页") { defaults = false }
             HorizontalDivider(Modifier.padding(horizontal = 15.dp))
             SettingRow("文章排版", "字号、行距与纸色") { defaults = true }
+        }
+        SettingsHeading("专栏与外观")
+        SectionCard {
+            SettingRow("音频倍速", "$speed × · 下次播放生效") {
+                speed = listOf(0.75f, 1f, 1.25f, 1.5f, 2f).firstOrNull { it > speed } ?: 0.75f
+                settings.edit().putFloat("speed", speed).apply()
+            }
+            SettingRow("讲义默认缩放", "$zoom ×") {
+                zoom = if (zoom >= 2f) 1f else zoom + 0.25f
+                settings.edit().putFloat("zoom", zoom).apply()
+            }
+            SettingRow("单页讲义宽度", if (width) "正文宽度" else "完整纸面") {
+                width = !width
+                settings.edit().putBoolean("crop", width).apply()
+            }
+            SettingRow("应用主题", if (night) "深色" else "浅色") {
+                night = !night
+                settings.edit().putBoolean("night", night).apply()
+            }
         }
         SettingsHeading("书库与订阅")
         SectionCard {
@@ -252,18 +279,20 @@ internal fun ReaderSettings(account: Account, busy: Boolean, downloads: () -> Un
 }
 
 @Composable
-private fun DefaultTypography(article: Boolean, close: () -> Unit) {
+internal fun DefaultTypography(article: Boolean, preview: ((TypographyOptions) -> Unit)? = null, close: () -> Unit) {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences(if (article) "rss-style" else "reading-style", Context.MODE_PRIVATE) }
-    val sizeRange = if (article) 15f..27f else .8f..2f
-    var size by remember { mutableFloatStateOf(prefs.getFloat("size", if (article) 19f else 1.15f).coerceIn(sizeRange)) }
-    val lines = if (article) 1.3f..2.1f else 1.2f..2.2f
-    var spacing by remember { mutableFloatStateOf(prefs.getFloat("spacing", if (article) 1.6f else 1.65f).coerceIn(lines)) }
-    val paperKey = if (article) "tone" else "paper"
-    var paper by remember { mutableStateOf(prefs.getString(paperKey, "WARM") ?: "WARM") }
-    var curl by remember { mutableStateOf(prefs.getBoolean("curl", true)) }
-
-    AlertDialog(onDismissRequest = close, title = { Text(if (article) "文章排版" else "图书排版") },
+    val original = remember { TypographyOptions.read(prefs, article) }
+    val sizeRange = original.sizeRange
+    val lines = original.lines
+    var size by remember { mutableFloatStateOf(original.size) }
+    var spacing by remember { mutableFloatStateOf(original.spacing) }
+    var paper by remember { mutableStateOf(original.paper) }
+    var curl by remember { mutableStateOf(original.curl) }
+    val draft = TypographyOptions(article, size, spacing, paper, curl)
+    androidx.compose.runtime.LaunchedEffect(draft) { preview?.invoke(draft) }
+    val cancel = { preview?.invoke(original); close() }
+    AlertDialog(onDismissRequest = cancel, title = { Text(if (article) "文章排版" else "图书排版") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text("字号")
@@ -282,12 +311,11 @@ private fun DefaultTypography(article: Boolean, close: () -> Unit) {
             }
         }, confirmButton = {
             TextButton(onClick = {
-                val editor = prefs.edit().putFloat("size", size).putFloat("spacing", spacing).putString(paperKey, paper)
-                if (!article) editor.putBoolean("curl", curl)
-                editor.apply()
+                draft.save(prefs)
+                preview?.invoke(draft)
                 close()
-            }) { Text("保存") }
-        }, dismissButton = { TextButton(close) { Text("取消") } })
+            }) { Text(if (preview == null) "保存" else "完成") }
+        }, dismissButton = { TextButton(cancel) { Text("取消") } })
 }
 
 @Composable

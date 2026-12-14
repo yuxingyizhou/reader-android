@@ -3,7 +3,6 @@ package top.yuxingyizhou.reader
 import android.app.Application
 import android.net.ConnectivityManager
 import android.net.Uri
-import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
@@ -29,18 +28,61 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
     private val network = application.getSystemService(ConnectivityManager::class.java)
     private var operation: Job? = null
     private var expiration: Job? = null
-    private var lastCheck: Long? = null
+
+    private val config = application.getSharedPreferences("reader-site", 0)
+    val server = MutableStateFlow(config.getString("origin", null)?.let {
+        Server(it, config.getString("instance", null) ?: return@let null, config.getBoolean("registration", false))
+    })
+    val refreshId = MutableStateFlow(0L)
+    private var background: Job? = null
+    private var seriesScope: kotlinx.coroutines.CompletableJob? = null
+    private var controller: SeriesController? = null
+    fun series(user: SignedIn): SeriesController = controller ?: run {
+        val job = kotlinx.coroutines.SupervisorJob(viewModelScope.coroutineContext[Job])
+        seriesScope = job
+        SeriesController(getApplication(), user.account.id, user.api,
+            kotlinx.coroutines.CoroutineScope(viewModelScope.coroutineContext + job)) { rejectSession(user.api, it) }
+            .also { controller = it }
+    }
+
+    fun connect(address: String) = perform {
+        if (active.value != null) return@perform
+        val site = withContext(Dispatchers.IO) { discover(address) }
+        check(config.edit().putString("origin", site.origin).putString("instance", site.instance)
+            .putBoolean("registration", site.registration).commit())
+        server.value = site
+    }
+
+    fun register(email: String, password: String) = perform {
+        val site = server.value?.takeIf { it.registration } ?: return@perform
+        withContext(Dispatchers.IO) {
+            ReaderApi(server = site).json("/api/auth/register",
+                org.json.JSONObject().put("email", email.trim()).put("password", password))
+        }
+        notice.value = "已注册，请登录"
+    }
+
+    private val callback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: android.net.Network) {
+            viewModelScope.launch { checkOnResume() }
+        }
+    }
+    override fun onCleared() {
+        network.unregisterNetworkCallback(callback)
+        super.onCleared()
+    }
 
     init {
+        network.registerDefaultNetworkCallback(callback)
         perform {
             try {
                 val stored = withContext(Dispatchers.IO) {
                     store.clearTemporaryBooks()
-                    store.vault.read()
+                    server.value?.let { store.vault.read(it) }
                 } ?: return@perform
-                activate(SignedIn(stored.first, ReaderApi(stored.second)))
+                activate(SignedIn(stored.first, ReaderApi(stored.second, server = checkNotNull(server.value))))
                 restoring.value = false
-                if (network.activeNetwork != null) update(current())
+                checkOnResume()
             } finally {
                 restoring.value = false
             }
@@ -48,17 +90,18 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
     }
 
     fun signIn(email: String, password: String) = perform {
-        val api = ReaderApi()
+        val api = ReaderApi(server = checkNotNull(server.value))
         val account = try {
             withContext(Dispatchers.IO) {
                 api.signIn(email.trim(), password)
                 val verified = api.session() ?: throw ApiFailure(401, null)
                 check(api.cookies().isNotEmpty())
-                store.vault.save(verified, api.cookies())
+                store.vault.save(verified, api.cookies(), api.server)
                 verified
             }
         } catch (error: ApiFailure) {
             notice.value = when (error.code) {
+                "INSTANCE_CHANGED" -> "服务器实例已更换，请重新测试连接"
                 "EMAIL_NOT_VERIFIED" -> "请先验证邮箱"
                 else -> if (error.status == 429) "尝试次数过多，请稍后重试" else "登录失败，请检查邮箱和密码"
             }
@@ -73,13 +116,18 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         if (busy.value) return
         perform {
             // Lock the account before performing any network work.
+            background?.cancel()
+            background?.join()
+            seriesScope?.cancel()
+            controller = null
             SeriesPlaybackService.revoke(old.account.id)
             withContext(Dispatchers.IO) { store.vault.clear() }
             expiration?.cancel()
             active.value = null
+            old.api.close()
             if (network.activeNetwork == null) return@perform
             try {
-                withContext(Dispatchers.IO) { old.api.signOut() }
+                withContext(Dispatchers.IO) { ReaderApi(old.api.cookies(), server = old.api.server).signOut() }
             } catch (_: IOException) {
                 // A disconnected device still signs out locally.
             }
@@ -90,12 +138,17 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
 
     fun checkOnResume() {
         val user = active.value ?: return
-        if (busy.value) return
-        if (user.account.expires <= System.currentTimeMillis()) {
-            perform { lock() }
-        } else if (network.activeNetwork != null &&
-            (lastCheck == null || SystemClock.elapsedRealtime() - checkNotNull(lastCheck) > 120_000)) {
-            perform(showErrors = false) { validate(current()) }
+        refreshId.value++
+        if (network.activeNetwork == null || background?.isActive == true) return
+        background = viewModelScope.launch {
+            try {
+                if (validate(user)) {
+                    controller?.retrySync()
+                    withContext(Dispatchers.IO) { store.refresh(user.account, user.api) }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: ApiFailure) { rejectSession(user.api, e) }
+            catch (_: Exception) { /* retain the last successful snapshot */ }
         }
     }
 
@@ -119,13 +172,14 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         if (active.value?.api === user.api) result(files)
     }
 
-    fun download(book: ShelfBook, remote: RemoteFile) = perform {
+    fun download(book: ShelfBook, remote: RemoteFile, done: () -> Unit = {}) = perform {
         val user = current()
         transfer.value = 0f
         try {
             withContext(Dispatchers.IO) {
                 store.download(user.account, user.api, book, remote) { transfer.value = it }
             }
+            done()
         } finally {
             transfer.value = null
         }
@@ -141,8 +195,14 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         val user = current()
         require(user.account.id == book.owner)
         withContext(Dispatchers.IO) { store.upload(user.api, book) }
-        update(user)
-        notice.value = "EPUB 已上传到 Reader"
+        try {
+            update(user)
+            notice.value = "EPUB 已上传到 Reader"
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            if (e is ApiFailure) rejectSession(user.api, e)
+            notice.value = "已上传，书架刷新失败，请在书架重试刷新"
+        }
     }
 
     fun usable(book: LocalBook) = active.value?.account?.let {
@@ -161,20 +221,22 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
     }
 
     private suspend fun validate(user: SignedIn): Boolean {
-        lastCheck = SystemClock.elapsedRealtime()
         val verified = withContext(Dispatchers.IO) { user.api.session() }
         if (active.value?.api !== user.api) return false
         if (verified?.id != user.account.id) {
             lock()
             return false
         }
-        withContext(Dispatchers.IO) { store.vault.save(verified, user.api.cookies()) }
+        withContext(Dispatchers.IO) { store.vault.save(verified, user.api.cookies(), user.api.server) }
+        if (active.value?.api !== user.api) return false
         if (verified != user.account) activate(SignedIn(verified, user.api))
         return true
     }
 
     private suspend fun lock() {
-        active.value?.let { SeriesPlaybackService.revoke(it.account.id) }
+        seriesScope?.cancel()
+        controller = null
+        active.value?.let { it.api.close(); SeriesPlaybackService.revoke(it.account.id) }
         active.value = null
         withContext(Dispatchers.IO) { store.vault.clear() }
         notice.value = "会话已结束，请重新登录"
@@ -183,6 +245,7 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
     private fun activate(user: SignedIn) {
         expiration?.cancel()
         active.value = user
+        series(user).retrySync()
         expiration = viewModelScope.launch {
             delay((user.account.expires - System.currentTimeMillis()).coerceAtLeast(0))
             if (active.value == user) {

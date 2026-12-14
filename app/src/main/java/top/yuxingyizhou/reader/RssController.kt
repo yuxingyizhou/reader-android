@@ -57,9 +57,24 @@ internal data class RssState(
     }
 }
 
+// Only confirmed writes and fresh snapshots enter this account-local store.
+internal class ArticleMarks {
+    private val listeners = mutableListOf<(RssEntry, RssMark) -> Unit>()
+    private val revisions = mutableMapOf<String, Long>()
+    var clock = 0L
+        private set
+    fun observe(listener: (RssEntry, RssMark) -> Unit) { listeners.add(listener) }
+    fun publish(entry: RssEntry, mark: RssMark, since: Long = clock) {
+        if ((revisions[entry.key] ?: 0L) > since) return
+        revisions[entry.key] = ++clock
+        listeners.forEach { it(entry, mark) }
+    }
+}
+
 internal class RssController(
     readerApi: ReaderApi,
     private val scope: CoroutineScope,
+    private val marks: ArticleMarks = ArticleMarks(),
     private val reject: (ApiFailure) -> Unit
 ) {
     private val api = RssApi(readerApi)
@@ -73,6 +88,10 @@ internal class RssController(
 
     private val current get() = mutable.value
     private fun update(change: (RssState) -> RssState) { mutable.value = change(current) }
+
+    init { marks.observe(::applyMark) }
+    private var retryAction: (() -> Unit)? = null
+    fun retryDetail() { retryAction?.invoke() }
 
     fun start() {
         if (started) return
@@ -158,19 +177,22 @@ internal class RssController(
     }
 
     private suspend fun loadSaved(page: Int) {
+        val snapshot = marks.clock
         val (saved, more) = withContext(requests) { api.saved(page) }
         savedPage = page
-        val keys = saved.mapTo(mutableSetOf(), RssEntry::key)
+
         update {
             it.copy(saved = if (page == 1) saved else (it.saved + saved).distinctBy(RssEntry::key),
-                savedMore = more, overrides = it.overrides.filterKeys { it !in keys || it == current.selected?.key })
+                savedMore = more)
         }
+        saved.forEach { marks.publish(it, it.mark, snapshot) }
     }
 
     private suspend fun loadFeeds(sources: List<RssSource>, front: Boolean, refresh: Boolean = false) = coroutineScope {
         sources.map { source -> async {
             val cursor = if (front) null else current.slices[source.id]?.next
             try {
+                val snapshot = marks.clock
                 val slice = withContext(requests) {
                     val page = api.feed(checkNotNull(source.url), cursor, refresh)
                     RssSlice(api.entries(source, page), page.next?.takeIf { it != cursor }, page.stale)
@@ -181,6 +203,7 @@ internal class RssController(
                     before.copy(slices = before.slices + (source.id to slice.copy(entries = entries)),
                         failed = before.failed - source.id)
                 }
+                if (!slice.stale) slice.entries.forEach { marks.publish(it, it.mark, snapshot) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -192,24 +215,27 @@ internal class RssController(
     }
 
     fun open(entry: RssEntry) {
+        retryAction = { open(entry) }
         articleJob?.cancel()
         update { it.copy(selected = entry.copy(mark = it.mark(entry)), detailLoading = true, detailError = null) }
         articleJob = scope.launch {
             var detail = entry
             var failure: String? = null
             try {
+                val snapshot = marks.clock
                 detail = withContext(requests) { api.detail(entry) }
-                update { if (it.selected?.key == entry.key) it.copy(selected = detail,
-                    overrides = it.overrides + (detail.key to detail.mark)) else it }
+                marks.publish(detail, detail.mark, snapshot)
+                update { if (it.selected?.key == entry.key) it.copy(selected = detail) else it }
                 if (!detail.archived) {
+                    retryAction = { change(detail, null) }
                     val mark = withContext(requests) { api.change(detail, opened = true) }
-                    saveMark(detail, mark)
+                    marks.publish(detail, mark)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (problem: Exception) {
                 val reason = error(problem)
-                failure = if (detail.article.body != null) "已读状态未同步，点此重试" else reason
+                failure = if (detail !== entry) "已读状态未同步，点此重试" else reason
             } finally {
                 if (current.selected?.key == entry.key && kotlin.coroutines.coroutineContext[Job]?.isCancelled != true) {
                     update { it.copy(detailLoading = false, detailError = failure) }
@@ -226,18 +252,23 @@ internal class RssController(
     fun star() {
         val ref = current.selected ?: return
         if (current.changing || current.detailLoading) return
-        val starred = !current.mark(ref).starred
+        change(ref, !current.mark(ref).starred)
+    }
+
+    private fun change(ref: RssEntry, starred: Boolean?) {
+        if (current.selected?.key != ref.key || current.changing) return
+        retryAction = { change(ref, starred) }
         update { it.copy(changing = true, detailError = null) }
         scope.launch {
             try {
-                val mark = withContext(requests) { api.change(ref, starred = starred) }
-                saveMark(ref, mark)
+                val mark = withContext(requests) { if (starred == null) api.change(ref, opened = true) else api.change(ref, starred = starred) }
+                marks.publish(ref, mark)
                 if (ref.archived && !mark.starred && current.selected?.key == ref.key) close()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 val message = error(failure)
-                update { if (it.selected?.key == ref.key) it.copy(detailError = "收藏操作失败。$message")
+                update { if (it.selected?.key == ref.key) it.copy(detailError = if (starred == null) "已读状态未同步，点此重试" else "收藏操作失败。$message")
                     else it.copy(message = message) }
             } finally {
                 update { it.copy(changing = false) }
@@ -245,12 +276,12 @@ internal class RssController(
         }
     }
 
-    private fun saveMark(entry: RssEntry, mark: RssMark) = update {
+    private fun applyMark(entry: RssEntry, mark: RssMark) = update {
         val updated = entry.copy(mark = mark)
         val saved = if (mark.starred && it.saved.none { item -> item.key == entry.key }) listOf(updated) + it.saved
-            else it.saved.map { item -> if (item.key == entry.key) updated else item }
+            else it.saved.map { item -> if (item.key == entry.key) item.copy(mark = mark) else item }
         it.copy(overrides = it.overrides + (entry.key to mark), saved = saved,
-            selected = it.selected?.let { item -> if (item.key == entry.key) updated else item })
+            selected = it.selected?.let { item -> if (item.key == entry.key) item.copy(mark = mark) else item })
     }
 
     fun readOpml(context: Context, uri: Uri, filename: String) = dialog {

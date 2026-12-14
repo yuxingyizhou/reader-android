@@ -117,13 +117,31 @@ private val coverColors = listOf(0xFF586A61, 0xFF766C54, 0xFF586679, 0xFF79564F,
 internal class MainActivity : FragmentActivity() {
     private val state by viewModels<ReaderViewModel>()
 
+    var target by mutableStateOf<ReadingSelection?>(null)
+    var returnBook: String? = null
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        target?.let { selection ->
+            val book = selection.book
+            outState.putStringArray("reader", arrayOf(book.owner, book.id, book.entryId, book.bookId, book.hash,
+                book.filename, book.title, book.author, book.imported.toString(), selection.remote?.bytes?.toString(), returnBook))
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         // The EPUB's last locator lives in Room. Recreate the fragment with a live publication.
         super.onCreate(null)
+        savedInstanceState?.getStringArray("reader")?.takeIf { it.size == 11 }?.let { raw ->
+            val v: Array<out String?> = raw
+            val book = LocalBook(raw[0], raw[1], v[2], v[3], raw[4], raw[5], raw[6], raw[7], raw[8].toBoolean())
+            target = ReadingSelection(book, v[9]?.toLongOrNull()?.let { RemoteFile(book.id, book.filename, it, book.hash) })
+            returnBook = v[10]
+        }
         enableEdgeToEdge()
         setContent {
             ReaderTheme {
-                Surface(Modifier.fillMaxSize(), color = paper) { ReaderRoot(this, state) }
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { ReaderRoot(this, state) }
             }
         }
     }
@@ -136,7 +154,20 @@ internal class MainActivity : FragmentActivity() {
 
 @Composable
 private fun ReaderTheme(content: @Composable () -> Unit) {
-    MaterialTheme(lightColorScheme(
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val prefs = remember { context.getSharedPreferences("series-style", 0) }
+    var dark by remember { mutableStateOf(prefs.getBoolean("night", false)) }
+    DisposableEffect(prefs) {
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == "night") dark = prefs.getBoolean("night", false)
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+    MaterialTheme(if (dark) androidx.compose.material3.darkColorScheme(
+        primary = Color(0xFFB5D5B6), background = Color(0xFF191D1A), surface = Color(0xFF191D1A),
+        surfaceVariant = Color(0xFF29302B), secondaryContainer = Color(0xFF374C39)
+    ) else lightColorScheme(
         primary = moss, onPrimary = Color.White, background = paper, onBackground = ink,
         surface = paper, onSurface = ink, surfaceVariant = panel, onSurfaceVariant = secondaryInk,
         secondaryContainer = tint, onSecondaryContainer = moss, outline = Color(0xFF79867A),
@@ -146,6 +177,7 @@ private fun ReaderTheme(content: @Composable () -> Unit) {
 
 @Composable
 private fun ReaderRoot(host: MainActivity, state: ReaderViewModel) {
+    val site by state.server.collectAsStateWithLifecycle()
     val signedIn by state.session.collectAsStateWithLifecycle()
     val restoring by state.restoring.collectAsStateWithLifecycle()
     val busy by state.busy.collectAsStateWithLifecycle()
@@ -162,7 +194,7 @@ private fun ReaderRoot(host: MainActivity, state: ReaderViewModel) {
         val user = signedIn
         when {
             restoring -> CircularProgressIndicator(Modifier.align(Alignment.Center))
-            user == null -> SignIn(busy, state::signIn)
+            user == null -> key(site) { SignIn(busy, state::signIn, site, state) }
             else -> key(user.account.id) { Library(host, state, user, busy) }
         }
         SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(horizontal = 12.dp, vertical = 8.dp))
@@ -170,7 +202,7 @@ private fun ReaderRoot(host: MainActivity, state: ReaderViewModel) {
 }
 
 @Composable
-private fun SignIn(busy: Boolean, submit: (String, String) -> Unit) {
+private fun SignIn(busy: Boolean, submit: (String, String) -> Unit, site: Server?, model: ReaderViewModel) {
     var email by rememberSaveable { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     val canSignIn = !busy && email.contains('@') && password.isNotBlank()
@@ -183,10 +215,30 @@ private fun SignIn(busy: Boolean, submit: (String, String) -> Unit) {
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(26.dp),
         verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-        Text("朝生暮死", color = moss, fontFamily = FontFamily.Serif, fontSize = 42.sp)
+        Text("朝生暮死", color = MaterialTheme.colorScheme.primary, fontFamily = FontFamily.Serif, fontSize = 42.sp)
         Spacer(Modifier.height(8.dp))
-        Text("登录 Reader 书架", color = secondaryInk, fontSize = 17.sp)
-        Spacer(Modifier.height(34.dp))
+        Text("登录 Reader 书架", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 17.sp)
+        var address by remember { mutableStateOf(site?.origin.orEmpty()) }
+        var editing by remember { mutableStateOf(site == null) }
+        var accepted by remember(address) { mutableStateOf(false) }
+        val numeric = address.trim().matches(Regex("""(?:[0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5}"""))
+        val http = numeric || address.trim().startsWith("http://", ignoreCase = true)
+        Spacer(Modifier.height(18.dp))
+        if (editing || site == null) {
+            OutlinedTextField(address, { address = it }, Modifier.fillMaxWidth(), enabled = !busy,
+                label = { Text("Reader 服务器地址") }, singleLine = true)
+            Text("HTTPS 域名或 http://192.168.1.20:17840")
+            if (http) Row(verticalAlignment = Alignment.CenterVertically) {
+                androidx.compose.material3.Checkbox(accepted, { accepted = it })
+                Text("我了解 HTTP 明文传输可能泄露密码、会话和阅读内容", color = MaterialTheme.colorScheme.error)
+            }
+            Button({ model.connect(if (numeric) "http://" + address.trim() else address); if (address == site?.origin) editing = false },
+                enabled = !busy && address.isNotBlank() && (!http || accepted)) { Text("测试并连接") }
+            return@Column
+        }
+        Text(site.origin)
+        if (site.origin.startsWith("http:")) Text("HTTP 明文连接", color = MaterialTheme.colorScheme.error)
+        TextButton({ editing = true; password = ""; email = "" }, enabled = !busy) { Text("切换服务器") }
         OutlinedTextField(email, { email = it }, Modifier.fillMaxWidth(),
             label = { Text("邮箱") }, singleLine = true, enabled = !busy,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
@@ -202,6 +254,7 @@ private fun SignIn(busy: Boolean, submit: (String, String) -> Unit) {
         Button(onClick = signIn, enabled = canSignIn, modifier = Modifier.fillMaxWidth()) {
             Text(if (busy) "正在登录…" else "登录")
         }
+        if (site.registration) TextButton({ model.register(email, password); password = "" }, enabled = canSignIn) { Text("注册账号") }
     }
 }
 
@@ -250,10 +303,12 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
         }
     }
     var tab by rememberSaveable { mutableStateOf(LibraryTab.HOME) }
-    val cloudProgress by produceState<List<RemoteReadingProgress>>(emptyList(), user.api) {
+    val refreshId by model.refreshId.collectAsStateWithLifecycle()
+    val cloudProgress by produceState<List<RemoteReadingProgress>>(user.api.lastReading, user.api, refreshId, tab) {
+        if (tab != LibraryTab.HOME) return@produceState
         if (host.getSystemService(ConnectivityManager::class.java).activeNetwork != null) {
             try {
-                value = withContext(Dispatchers.IO) { user.api.recentReading() }
+                value = withContext(Dispatchers.IO) { user.api.recentReading() }.also { user.api.lastReading = it }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: ApiFailure) {
@@ -268,20 +323,23 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
     var query by rememberSaveable { mutableStateOf("") }
     var downloads by rememberSaveable { mutableStateOf(false) }
     var order by rememberSaveable { mutableStateOf(BookOrder.ADDED) }
-    var selected by rememberSaveable { mutableStateOf<String?>(null) }
-    var reading by remember { mutableStateOf<ReadingSelection?>(null) }
+    var selected by rememberSaveable { mutableStateOf(host.returnBook?.takeIf { host.target?.book?.owner == owner }) }
+    var reading by remember { mutableStateOf(host.target?.takeIf { it.book.owner == owner }) }
+    androidx.compose.runtime.SideEffect {
+        host.target = reading
+        host.returnBook = selected
+    }
     var openingBook by remember { mutableStateOf(false) }
     val grid = rememberLazyGridState()
     val savedList = rememberLazyListState()
     val rssList = rememberLazyListState()
     val job = rememberCoroutineScope()
-    val rss = remember(user.api) { RssController(user.api, job) { model.rejectSession(user.api, it) } }
-    val favorites = remember(user.api) { RssController(user.api, job) { model.rejectSession(user.api, it) } }
+    val marks = remember(user.api) { ArticleMarks() }
+    val rss = remember(user.api) { RssController(user.api, job, marks) { model.rejectSession(user.api, it) } }
+    val favorites = remember(user.api) { RssController(user.api, job, marks) { model.rejectSession(user.api, it) } }
     val rssState by rss.state.collectAsStateWithLifecycle()
     val saved by favorites.state.collectAsStateWithLifecycle()
-    val series = remember(user.api) {
-        SeriesController(host.applicationContext, owner, user.api, job) { model.rejectSession(user.api, it) }
-    }
+    val series = model.series(user)
     val audio = remember(series) {
         SeriesAudio(host.applicationContext, series, job)
     }
@@ -357,7 +415,7 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
             when (tab) {
                 LibraryTab.HOME -> ReaderHome(featured, user.api, model.store, books.size,
                     books.count { it.display.local.isNotEmpty() }, busy, openingBook,
-                    loadActivity = user.api::readingDays, settings = { tab = LibraryTab.SETTINGS }, showShelf = showBooks) { book, primary ->
+                    refreshId = refreshId, loadActivity = user.api::readingDays, settings = { tab = LibraryTab.SETTINGS }, showShelf = showBooks) { book, primary ->
                     val cloud = book.cloud
                     val shelf = book.display.remote ?: cloud?.homeShelf(owner)
                     when {
@@ -410,9 +468,9 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
         if (tab != LibraryTab.SERIES) audioState.chapter?.let {
             SeriesAudioBar(it, audioState, seriesState, series, audio)
         }
-        NavigationBar(containerColor = panel, windowInsets = androidx.compose.foundation.layout.WindowInsets(0.dp)) {
-            val colors = NavigationBarItemDefaults.colors(indicatorColor = tint, selectedIconColor = moss,
-                selectedTextColor = moss, unselectedIconColor = secondaryInk, unselectedTextColor = secondaryInk)
+        NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceVariant, windowInsets = androidx.compose.foundation.layout.WindowInsets(0.dp)) {
+            val colors = NavigationBarItemDefaults.colors(indicatorColor = MaterialTheme.colorScheme.secondaryContainer, selectedIconColor = MaterialTheme.colorScheme.primary,
+                selectedTextColor = MaterialTheme.colorScheme.primary, unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant, unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant)
             LibraryTab.entries.filter { it != LibraryTab.SETTINGS }.forEach { destination ->
                 NavigationBarItem(selected = tab == destination, onClick = { tab = destination },
                     label = { Text(destination.label, maxLines = 1, fontSize = 12.sp) },
@@ -448,6 +506,10 @@ private fun SubscriptionIcon() {
 @Composable
 private fun BookDetail(book: DisplayBook, api: ReaderApi, model: ReaderViewModel, busy: Boolean,
                        back: () -> Unit, read: (ReadingSelection) -> Unit) {
+    var repair by remember(book.key) { mutableStateOf(0) }
+    val valid by produceState<Set<String>?>(null, book.local, repair) {
+        value = withContext(Dispatchers.IO) { book.local.filter { model.store.valid(it.fileRecord()) }.map { it.hash }.toSet() }
+    }
     var versions by remember(book.key) { mutableStateOf<List<RemoteFile>?>(null) }
     var requested by remember(book.key) { mutableStateOf(false) }
     val remote = book.remote
@@ -468,16 +530,20 @@ private fun BookDetail(book: DisplayBook, api: ReaderApi, model: ReaderViewModel
                 ShelfCover(book, api, model.store, Modifier.width(101.dp))
                 Column(Modifier.weight(1f).padding(start = 18.dp)) {
                     Text(book.title, fontWeight = FontWeight.Bold, fontSize = 24.sp, lineHeight = 30.sp)
-                    if (book.author.isNotBlank()) Text(book.author, color = secondaryInk, modifier = Modifier.padding(top = 8.dp))
+                    if (book.author.isNotBlank()) Text(book.author, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
                 }
             }
-            book.remote?.intro?.let { Text(it, Modifier.padding(top = 22.dp), color = secondaryInk, lineHeight = 24.sp) }
+            book.remote?.intro?.let { Text(it, Modifier.padding(top = 22.dp), color = MaterialTheme.colorScheme.onSurfaceVariant, lineHeight = 24.sp) }
             HorizontalDivider(Modifier.padding(vertical = 22.dp))
             for (file in book.local) {
+                if (valid?.contains(file.hash) != true) {
+                    Text(if (valid == null) "正在校验文件…" else "本地文件缺失或损坏，请重新下载或导入")
+                    continue
+                }
                 Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f).padding(end = 10.dp)) {
                         Text(file.filename, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Text("可离线阅读", fontSize = 12.sp, color = secondaryInk)
+                        Text("可离线阅读", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Button(onClick = { read(ReadingSelection(file.fileRecord())) }) { Text("阅读") }
                 }
@@ -490,19 +556,19 @@ private fun BookDetail(book: DisplayBook, api: ReaderApi, model: ReaderViewModel
                     Text(if (versions == null) "查找云端 EPUB" else "重新查找")
                 }
                 versions?.let { list ->
-                    if (list.isEmpty() && book.local.isEmpty()) Text("这本书暂无云端 EPUB", color = secondaryInk)
-                    list.filterNot { cloud -> book.local.any { it.hash == cloud.hash } }.forEach { file ->
+                    if (list.isEmpty() && book.local.isEmpty()) Text("这本书暂无云端 EPUB", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    list.filterNot { cloud -> valid == null || valid?.contains(cloud.hash) == true }.forEach { file ->
                         Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
                             Text(file.filename, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(onClick = { read(ReadingSelection(remote, file)) }, enabled = !busy) { Text("在线阅读") }
-                                TextButton(onClick = { model.download(remote, file) }, enabled = !busy) { Text("下载到本机") }
+                                TextButton(onClick = { model.download(remote, file) { repair++ } }, enabled = !busy) { Text("下载到本机") }
                             }
                         }
                     }
                 }
             } else if (book.local.isEmpty()) {
-                Text("这本书暂无可下载的 EPUB", color = secondaryInk)
+                Text("这本书暂无可下载的 EPUB", color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             transfer?.let { value ->
                 LinearProgressIndicator(progress = { value }, modifier = Modifier.padding(vertical = 12.dp).fillMaxWidth())

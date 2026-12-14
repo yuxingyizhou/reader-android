@@ -459,6 +459,9 @@ internal fun SeriesAudioBar(chapter: SeriesChapter, playback: SeriesAudioState, 
                 seekStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 val asset = chapter.audio
                 val conflict = asset?.let { state.conflicts[it.key] }
+                if (asset != null && conflict == null) state.failures[asset.key]?.let { problem ->
+                    TextButton(onClick = controller::retrySync) { Text("$problem · 重试") }
+                }
                 if (asset != null && conflict != null) SeriesProgressChoice(SeriesKind.AUDIO, conflict, controller::retrySync) {
                     if (controller.resolveConflict(asset, it) != null && !it) audio.adoptCloud(asset)
                 }

@@ -119,7 +119,11 @@ internal class SeriesPlayback(private val player: ExoPlayer, private val scope: 
         refresh()
     }
 
-    fun speed(value: Float) { player.setPlaybackSpeed(value); refresh() }
+    fun speed(value: Float) {
+        controller?.api?.preferences?.edit()?.putFloat("speed", value)?.apply()
+        player.setPlaybackSpeed(value)
+        refresh()
+    }
     fun pause() { player.pause(); checkpoint(); refresh() }
 
     fun adoptCloud(asset: SeriesAsset) {
@@ -171,6 +175,7 @@ internal class SeriesPlayback(private val player: ExoPlayer, private val scope: 
     private fun load(chapter: SeriesChapter, restart: Boolean) {
         val source = checkNotNull(controller)
         val asset = checkNotNull(chapter.audio)
+        player.setPlaybackSpeed(source.api.preferences.getFloat("speed", 1f).coerceIn(0.5f, 3f))
         source.remember(chapter, SeriesKind.AUDIO, directory)
         val progress = source.value(asset)
         resumeAt = if (progress.complete || restart) 0L else (progress.position * 1000).toLong()
@@ -180,7 +185,7 @@ internal class SeriesPlayback(private val player: ExoPlayer, private val scope: 
         lastSaved = resumeAt
         mutable.value = SeriesAudioState(chapter = chapter, position = resumeAt, loading = true, speed = player.playbackParameters.speed)
         val file = source.api.direct.file(asset)
-        val uri = if (file == null) Uri.parse(ORIGIN + asset.path) else Uri.fromFile(file)
+        val uri = if (file == null) Uri.parse(source.api.origin + asset.path) else Uri.fromFile(file)
         val item = MediaItem.Builder().setMediaId(chapter.id).setUri(uri)
             .setMediaMetadata(MediaMetadata.Builder().setTitle(chapter.title)
                 .setArtist(directory?.title).build()).build()

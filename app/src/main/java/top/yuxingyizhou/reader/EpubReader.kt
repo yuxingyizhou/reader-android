@@ -97,16 +97,11 @@ private enum class Tool { CONTENTS, PROGRESS, STYLE }
 internal fun EpubReader(host: MainActivity, model: ReaderViewModel, user: SignedIn,
                         selection: ReadingSelection, close: () -> Unit) {
     val prefs = remember { host.getSharedPreferences("reading-style", Context.MODE_PRIVATE) }
-    var style by remember {
-        mutableStateOf(ReadingStyle(
-            Paper.entries.firstOrNull { it.name == prefs.getString("paper", null) } ?: Paper.WARM,
-            prefs.getFloat("size", 1.15f).coerceIn(.8f, 2f),
-            prefs.getFloat("spacing", 1.65f).coerceIn(1.2f, 2.2f)
-        ))
-    }
+    val initial = remember { TypographyOptions.read(prefs, false) }
+    var style by remember { mutableStateOf(ReadingStyle(Paper.valueOf(initial.paper), initial.size, initial.spacing)) }
     val scope = rememberCoroutineScope()
     var chrome by rememberSaveable { mutableStateOf(true) }
-    var curl by remember { mutableStateOf(prefs.getBoolean("curl", true)) }
+    var curl by remember { mutableStateOf(initial.curl) }
     var gestureHost by remember { mutableStateOf<CurlGestureHost?>(null) }
     var headerSize by remember { mutableStateOf(0) }
     var footerSize by remember { mutableStateOf(0) }
@@ -257,8 +252,7 @@ internal fun EpubReader(host: MainActivity, model: ReaderViewModel, user: Signed
 
     LaunchedEffect(style, navigator, curl) {
         navigator?.submitPreferences(style.preferences())
-        prefs.edit().putString("paper", style.paper.name).putFloat("size", style.size)
-            .putFloat("spacing", style.spacing).putBoolean("curl", curl).apply()
+
     }
 
     val background = Color(style.paper.background)
@@ -343,8 +337,8 @@ internal fun EpubReader(host: MainActivity, model: ReaderViewModel, user: Signed
                             items(chapters) { (link, level) ->
                                 Text(link.title ?: pub.url(link).toString(),
                                     Modifier.fillMaxWidth().clickable {
-                                        navigator?.go(link, true)
-                                        tool = null
+                                        if (runCatching { navigator?.go(link, true) }.getOrNull() == true) tool = null
+                                        else android.widget.Toast.makeText(host, "目录位置无效", android.widget.Toast.LENGTH_SHORT).show()
                                     }.padding(start = (level.coerceAtMost(5) * 12).dp, top = 13.dp, bottom = 13.dp),
                                     maxLines = 3, overflow = TextOverflow.Ellipsis)
                             }
@@ -359,32 +353,19 @@ internal fun EpubReader(host: MainActivity, model: ReaderViewModel, user: Signed
                 confirmButton = {
                     TextButton(onClick = {
                         scope.launch {
-                            val target = publication?.locateProgression(value.toDouble())
-                            if (target != null) navigator?.go(target, true)
-                            tool = null
+                            val accepted = try {
+                                publication?.locateProgression(value.toDouble())?.let { navigator?.go(it, true) } == true
+                            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                            catch (_: Exception) { false }
+                            if (accepted) tool = null else android.widget.Toast.makeText(host, "无法跳到该进度", android.widget.Toast.LENGTH_SHORT).show()
                         }
                     }) { Text("跳转") }
                 }, dismissButton = { TextButton(onClick = { tool = null }) { Text("取消") } })
         }
-        Tool.STYLE -> AlertDialog(onDismissRequest = { tool = null }, title = { Text("阅读排版") },
-            text = {
-                Column {
-                    Text("字号")
-                    Slider(style.size, { style = style.copy(size = it) }, valueRange = .8f..2f)
-                    Text("行距")
-                    Slider(style.spacing, { style = style.copy(spacing = it) }, valueRange = 1.2f..2.2f)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Paper.entries.forEach { tone ->
-                            FilterChip(selected = style.paper == tone, onClick = { style = style.copy(paper = tone) },
-                                label = { Text(tone.label) })
-                        }
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(curl, { curl = it })
-                        Text("仿真翻页")
-                    }
-                }
-            }, confirmButton = { TextButton(onClick = { tool = null }) { Text("完成") } })
+        Tool.STYLE -> DefaultTypography(false, { draft ->
+            style = ReadingStyle(Paper.valueOf(draft.paper), draft.size, draft.spacing)
+            curl = draft.curl
+        }) { tool = null }
         null -> Unit
     }
 }

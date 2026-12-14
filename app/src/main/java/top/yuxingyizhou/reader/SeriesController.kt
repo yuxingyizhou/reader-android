@@ -20,7 +20,9 @@ internal data class SeriesState(val items: List<SeriesSummary> = emptyList(), va
                                 val resume: SeriesResume? = null, val loading: Boolean = true,
                                 val indexMessage: String? = null,
                                 val error: String? = null, val progress: Map<String, SeriesProgress> = emptyMap(),
-                                val syncError: String? = null, val conflicts: Map<String, SeriesConflict> = emptyMap())
+                                val failures: Map<String, String> = emptyMap(), val conflicts: Map<String, SeriesConflict> = emptyMap()) {
+    val syncError get() = failures.values.firstOrNull()
+}
 
 internal class SeriesController(context: Context, val owner: String, reader: ReaderApi,
                                 private val scope: CoroutineScope, private val reject: (ApiFailure) -> Unit) {
@@ -31,6 +33,7 @@ internal class SeriesController(context: Context, val owner: String, reader: Rea
     val state = mutable.asStateFlow()
     private var loadJob: Job? = null
     private var started = false
+    private var target: Pair<String?, SeriesKind?> = null to null
     private var directoryId: String? = null
     private data class Write(var known: SeriesProgress, var pending: SeriesProgress? = null,
                              var running: Boolean = false, var conflict: Boolean = false,
@@ -76,6 +79,7 @@ internal class SeriesController(context: Context, val owner: String, reader: Rea
 
     fun directory(id: String, openChapter: String? = null, preferred: SeriesKind? = null) {
         directoryId = id
+        target = openChapter to preferred
         update { it.copy(detail = null, inDirectory = true, lesson = null, loading = true, error = null) }
         runLoad("无法加载目录，请重试") {
             val detail = withContext(Dispatchers.IO) { api.detail(id) }
@@ -87,7 +91,7 @@ internal class SeriesController(context: Context, val owner: String, reader: Rea
 
     fun retry() {
         val id = directoryId
-        if (id == null) home() else directory(id)
+        if (id == null) home() else directory(id, target.first, target.second)
     }
 
     fun open(chapter: SeriesChapter, preferred: SeriesKind? = null) {
@@ -139,22 +143,38 @@ internal class SeriesController(context: Context, val owner: String, reader: Rea
     private val catalogs = mutableMapOf<String, String>()
     fun flushAll() { assets.values.forEach { asset -> writes[asset.key]?.let { flush(asset, it) } } }
 
+    private var replay: Job? = null
+
     fun retrySync() {
         flushAll()
-        val id = directoryId ?: return
-        if (writes.values.none { it.conflict }) return
-        scope.launch {
-            try {
-                val detail = withContext(Dispatchers.IO) { api.detail(id) }
-                if (directoryId != id) return@launch
-                mergeProgress(detail)
-                update { it.copy(detail = detail, syncError = null) }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                update { it.copy(syncError = mediaError(failure, "无法同步进度，请重试")) }
+        if (replay?.isActive == true) return
+        val pending = preferences.all.mapNotNull { (key, raw) ->
+            val prefix = ownerKey + "pending:"
+            if (!key.startsWith(prefix)) return@mapNotNull null
+            val media = key.removePrefix(prefix)
+            if (writes[media]?.let { !it.conflict } == true) return@mapNotNull null
+            val id = catalogs[media] ?: runCatching { JSONObject(raw as String).getString("series") }.getOrNull()
+            id?.let { it to media }
+        }.groupBy({ it.first }, { it.second })
+        replay = scope.launch {
+            for ((id, keys) in pending) {
+                try {
+                    val detail = withContext(Dispatchers.IO) { api.detail(id, fresh = true) }
+                    mergeProgress(detail)
+                    if (directoryId == id) update { it.copy(detail = detail) }
+                    val available = detail.chapters.flatMap(SeriesChapter::available).map { it.key }.toSet()
+                    for (key in keys - available) fail(key, "原章节已不可用，进度仍保留在本机")
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    for (key in keys) fail(key, mediaError(failure, "无法同步进度，请重试"))
+                }
             }
         }
+    }
+
+    private fun fail(key: String, reason: String) {
+        update { it.copy(failures = it.failures + (key to reason)) }
     }
 
     fun resolveConflict(asset: SeriesAsset, keepLocal: Boolean): SeriesProgress? {
@@ -167,7 +187,7 @@ internal class SeriesController(context: Context, val owner: String, reader: Rea
         slot.fileChanged = false
         slot.known = cloud
         slot.pending = if (keepLocal) choice.local.copy(revision = cloud.revision) else null
-        update { it.copy(conflicts = it.conflicts - asset.key, syncError = null) }
+        update { it.copy(conflicts = it.conflicts - asset.key, failures = it.failures - asset.key) }
         val pending = slot.pending
         if (pending == null) preferences.edit().remove(ownerKey + "pending:${asset.key}").apply()
         else persist(latest, pending)
@@ -188,6 +208,7 @@ internal class SeriesController(context: Context, val owner: String, reader: Rea
             assets[item.key] = item
             catalogs[item.key] = detail.id
             val slot = writes[item.key]
+            if (slot != null && item.progress.revision < slot.known.revision && !slot.conflict) return@forEach
             if (slot == null || !slot.running && (slot.conflict || slot.pending == null || item.progress.revision > slot.known.revision)) {
                 val known = withLocalAnchor(item)
                 val pending = savedPending(item)
@@ -231,7 +252,7 @@ internal class SeriesController(context: Context, val owner: String, reader: Rea
                         slot.pending?.let { persist(asset, it) }
                     }
                 }
-                update { it.copy(syncError = null) }
+                update { it.copy(failures = it.failures - asset.key) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -242,7 +263,7 @@ internal class SeriesController(context: Context, val owner: String, reader: Rea
                     val catalog = catalogs[asset.key]
                     if (catalog != null) syncScope.launch {
                         try {
-                            val detail = withContext(Dispatchers.IO) { api.detail(catalog) }
+                            val detail = withContext(Dispatchers.IO) { api.detail(catalog, fresh = true) }
                             mergeProgress(detail)
                         } catch (cancelled: CancellationException) {
                             throw cancelled
@@ -251,7 +272,7 @@ internal class SeriesController(context: Context, val owner: String, reader: Rea
                         }
                     }
                 }
-                update { it.copy(syncError = seriesProblem(failure, "进度已暂存，联网后可重试同步")) }
+                fail(asset.key, seriesProblem(failure, "进度已暂存，联网后可重试同步"))
             } finally {
                 slot.running = false
             }
@@ -263,7 +284,7 @@ internal class SeriesController(context: Context, val owner: String, reader: Rea
     }
 
     private fun persist(asset: SeriesAsset, value: SeriesProgress) {
-        val data = JSONObject().put("position", value.position).put("complete", value.complete)
+        val data = JSONObject().put("series", catalogs[asset.key]).put("position", value.position).put("complete", value.complete)
             .put("revision", value.revision).put("pageOffset", value.pageOffset).put("fileVersion", asset.fileVersion)
         preferences.edit().putString(ownerKey + "pending:${asset.key}", data.toString()).apply()
     }

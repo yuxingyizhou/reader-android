@@ -82,6 +82,7 @@ class RssReadingTest {
                 newer.click()
                 assertTrue(device.wait(Until.hasObject(By.text("用来验证的原生正文。")), 20_000))
                 tap("收藏")
+                tap("收藏操作失败。断网")
                 assertTrue(device.wait(Until.hasObject(By.text("已收藏")), 20_000))
                 assertTrue(server.marked.get())
                 tap("原文")
@@ -139,6 +140,7 @@ class RssReadingTest {
 }
 
 private class RssFixture {
+    private val failFirstStar = AtomicBoolean(true)
     private val starred = AtomicBoolean(false)
     val marked = AtomicBoolean(false)
     val imported = AtomicBoolean(false)
@@ -190,6 +192,7 @@ private class RssFixture {
                         val mutation = checkNotNull(input)
                         assertEquals("a-$number", mutation.getJSONObject("article").getString("id"))
                         if (mutation.optBoolean("opened")) marked.set(true)
+                        if (mutation.has("starred") && failFirstStar.getAndSet(false)) throw java.io.IOException("断网")
                         if (mutation.has("starred")) starred.set(mutation.getBoolean("starred"))
                         mark(number)
                     }

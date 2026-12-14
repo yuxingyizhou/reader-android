@@ -35,10 +35,11 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
+
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -98,18 +99,20 @@ internal fun inProgressBooks(books: List<HomeBook>, cloud: List<RemoteReadingPro
 
 @Composable
 internal fun ReaderHome(books: List<HomeBook>, api: ReaderApi, store: ReaderStore,
-                        total: Int, downloads: Int, busy: Boolean, openingBook: Boolean, loadActivity: () -> Map<String, Int>,
+                        total: Int, downloads: Int, busy: Boolean, openingBook: Boolean, refreshId: Long = 0, loadActivity: () -> Map<String, Int>,
                         settings: () -> Unit, showShelf: () -> Unit, open: (HomeBook, Boolean) -> Unit) {
     val context = LocalContext.current
-    val activity by produceState<Map<String, Int>?>(null, api) {
+    var cached by androidx.compose.runtime.remember(api) { androidx.compose.runtime.mutableStateOf(api.lastActivity != null) }
+    val activity by produceState<Map<String, Int>?>(api.lastActivity, api, refreshId) {
+        cached = api.lastActivity != null
         val network = context.getSystemService(ConnectivityManager::class.java)
         if (network.activeNetwork != null) {
             value = try {
-                withContext(Dispatchers.IO) { loadActivity() }
+                withContext(Dispatchers.IO) { loadActivity() }.also { api.lastActivity = it; cached = false }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                null
+                api.lastActivity
             }
         }
     }
@@ -137,6 +140,7 @@ internal fun ReaderHome(books: List<HomeBook>, api: ReaderApi, store: ReaderStor
         }
         val days = activity
         if (days != null) {
+            if (cached) Text("上次同步的阅读统计", fontSize = 12.sp)
             ReadingWeek(days)
         } else {
             Surface(Modifier.padding(top = 19.dp, bottom = 22.dp).fillMaxWidth(),

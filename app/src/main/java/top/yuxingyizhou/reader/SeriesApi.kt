@@ -31,6 +31,8 @@ internal fun validateSeriesId(id: String): String {
 }
 
 internal class SeriesApi(context: Context, private val owner: String, private val api: ReaderApi) {
+    val origin get() = api.origin
+    val preferences = context.getSharedPreferences("series-style", Context.MODE_PRIVATE)
     val direct = SeriesDirect(context, owner)
     private val cache = context.getSharedPreferences("series-index", Context.MODE_PRIVATE)
 
@@ -63,8 +65,8 @@ internal class SeriesApi(context: Context, private val owner: String, private va
         return SeriesIndex(items, status ?: issues.takeIf(String::isNotBlank))
     }
 
-    fun detail(id: String): SeriesDetail {
-        val result = data("/api/series/${validateSeriesId(id)}").first
+    fun detail(id: String, fresh: Boolean = false): SeriesDetail {
+        val result = data("/api/series/${validateSeriesId(id)}", fresh).first
         if (result.getString("id") != id) throw IOException("专栏资料已变化")
         val chapters = result.getJSONArray("chapters").objects().map {
             val chapter = validateSeriesId(it.getString("id"))
@@ -104,7 +106,7 @@ internal class SeriesApi(context: Context, private val owner: String, private va
         return response
     }
 
-    private fun data(path: String): Pair<JSONObject, Boolean> {
+    private fun data(path: String, fresh: Boolean = false): Pair<JSONObject, Boolean> {
         val key = owner + path
         return try {
             val json = api.json(path) as JSONObject
@@ -112,6 +114,7 @@ internal class SeriesApi(context: Context, private val owner: String, private va
             json to false
         } catch (failure: IOException) {
             if (failure is ApiFailure && failure.status < 500) throw failure
+            if (fresh) throw failure
             val cached = cache.getString(key, null) ?: throw failure
             JSONObject(cached) to true
         }

@@ -261,10 +261,11 @@ internal fun SeriesPdf(chapter: SeriesChapter, asset: SeriesAsset, progress: Ser
     var document by remember(asset.key) { mutableStateOf<SeriesPdfDocument?>(null) }
     var pages by remember(asset.key) { mutableStateOf<List<PdfPageSize>>(emptyList()) }
     var viewport by remember { mutableStateOf(IntSize.Zero) }
-    var zoom by remember(asset.key) { mutableFloatStateOf(1f) }
+    var zoom by remember(asset.key) { mutableFloatStateOf(controller.api.preferences.getFloat("zoom", 1f).coerceIn(1f, 3f)) }
     var horizontal by remember(asset.key) { mutableIntStateOf(0) }
     var crops by remember(asset.key) { mutableStateOf<Map<Int, PdfCrop>>(emptyMap()) }
     var error by remember(asset.key) { mutableStateOf<String?>(null) }
+    var widthError by remember(asset.key) { mutableStateOf<String?>(null) }
     var retry by remember(asset.key) { mutableIntStateOf(0) }
 
     val tiles = remember(pages, viewport.width, zoom, crops) {
@@ -300,6 +301,14 @@ internal fun SeriesPdf(chapter: SeriesChapter, asset: SeriesAsset, progress: Ser
             require(sizes.isNotEmpty())
             document = checkNotNull(opened)
             pages = sizes
+            if (sizes.size == 1 && controller.api.preferences.getBoolean("crop", false)) {
+                try {
+                    val crop = withContext(Dispatchers.IO) { checkNotNull(opened).crop(1) }
+                    anchor = currentAnchor()
+                    crops = mapOf(1 to crop)
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) { widthError = controller.mediaError(e, "无法计算正文宽度") }
+            }
             awaitCancellation()
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -400,7 +409,9 @@ internal fun SeriesPdf(chapter: SeriesChapter, asset: SeriesAsset, progress: Ser
                 else -> LazyColumn(state = list, modifier = Modifier.fillMaxSize()) {
                     items(tiles.size) { index ->
                         val tile = tiles[index]
-                        val bitmap by produceState<Bitmap?>(null, tile, source, viewport.width, horizontal) {
+                        var tileError by remember(tile, source, horizontal) { mutableStateOf<String?>(null) }
+                        var attempt by remember(tile) { mutableIntStateOf(0) }
+                        val bitmap by produceState<Bitmap?>(null, tile, source, viewport.width, horizontal, attempt) {
                             value = null
                             try {
                                 value = withContext(Dispatchers.IO) {
@@ -409,12 +420,15 @@ internal fun SeriesPdf(chapter: SeriesChapter, asset: SeriesAsset, progress: Ser
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
                             } catch (failure: Exception) {
-                                error = controller.mediaError(failure, if (failure is InterruptedIOException) "讲义加载超时，请重试"
+                                tileError = controller.mediaError(failure, if (failure is InterruptedIOException) "讲义加载超时，请重试"
                                     else "此页暂时无法显示")
                             }
                         }
                         Box(Modifier.fillMaxWidth().height(with(density) { tile.height.toDp() })
                             .background(androidx.compose.ui.graphics.Color.White)) {
+                            tileError?.let {
+                                TextButton({ tileError = null; attempt++ }, Modifier.align(Alignment.Center)) { Text("$it · 重试此段") }
+                            }
                             bitmap?.let {
                                 Image(remember(it) { it.asImageBitmap() }, null, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
                             }
@@ -435,7 +449,9 @@ internal fun SeriesPdf(chapter: SeriesChapter, asset: SeriesAsset, progress: Ser
                 TextButton({ setZoom(zoom / 1.25f) }, enabled = zoom > 1f, contentPadding = PaddingValues(6.dp)) { Text("−") }
                 TextButton({ setZoom(zoom * 1.25f) }, enabled = zoom < 3f, contentPadding = PaddingValues(6.dp)) { Text("+") }
                 if (pages.size > 1) TextButton({ changePage(1) }, enabled = anchor.page < pages.size) { Text("下一页") }
+                widthError?.let { TextButton({ widthError = null }) { Text(it) } }
                 if (source != null && pages.size == 1) PdfWidthButton(crops.containsKey(anchor.page)) {
+                    widthError = null
                     val page = anchor.page
                     anchor = currentAnchor()
                     if (crops.containsKey(page)) crops = crops - page
@@ -447,7 +463,7 @@ internal fun SeriesPdf(chapter: SeriesChapter, asset: SeriesAsset, progress: Ser
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (failure: Exception) {
-                            error = controller.mediaError(failure, "无法计算讲义内容宽度")
+                            widthError = controller.mediaError(failure, "无法计算讲义内容宽度，请再点一次")
                         }
                     }
                 }

@@ -120,7 +120,10 @@ class SeriesReadingTest {
             server.updatePdfFromWeb(0.71)
             withContext(Dispatchers.Main) { first.save(pdf, 1.0, false, pageOffset = 0.29) }
             withTimeout(5000) { first.state.first { it.syncError != null } }
-            val reopened = open()
+            val reopened = SeriesController(context, owner, server.api, scope) {}
+            withContext(Dispatchers.Main) { reopened.retrySync() }
+            withTimeout(5000) { reopened.state.first { it.conflicts[pdf.key]?.cloud != null } }
+            assertEquals(null, reopened.state.value.detail)
             assertEquals(0.29, checkNotNull(reopened.value(pdf).pageOffset), 0.001)
             assertEquals(0.71, server.pageOffset(), 0.001)
             val conflict = checkNotNull(reopened.state.value.conflicts[pdf.key])

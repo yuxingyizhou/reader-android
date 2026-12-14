@@ -154,10 +154,11 @@ internal fun RssList(controller: RssController, state: RssState, list: LazyListS
             if (!state.loading && state.filter != RssFilter.STARRED) {
                 val failures = state.activeSources().count { it.id in state.failed || state.slices[it.id]?.stale == true }
                 if (failures > 0) item {
-                    TextButton(onClick = controller::retrySources) { Text("$failures 个订阅源更新失败 · 重试") }
+                    TextButton(onClick = controller::retrySources) { Text(if (failures == state.activeSources().size) "全部订阅源更新失败 · 重试" else "$failures 个订阅源更新失败 · 重试") }
                 }
             }
-            if (shown.isEmpty() && !state.loading && state.listError == null) {
+            if (shown.isEmpty() && !state.loading && state.listError == null &&
+                (state.filter == RssFilter.STARRED || state.activeSources().none { it.id in state.failed || state.slices[it.id]?.stale == true })) {
                 item {
                     val message = when {
                         state.filter == RssFilter.STARRED -> "还没有收藏"
@@ -299,10 +300,10 @@ internal fun RssReading(entry: RssEntry, state: RssState, controller: RssControl
     BackHandler(onBack = controller::close)
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("rss-style", Context.MODE_PRIVATE) }
-    var size by remember { mutableFloatStateOf(prefs.getFloat("size", 19f).coerceIn(15f, 27f)) }
-    var spacing by remember { mutableFloatStateOf(prefs.getFloat("spacing", 1.6f).coerceIn(1.3f, 2.1f)) }
-    var tone by remember { mutableStateOf(ArticlePaper.entries.firstOrNull { it.name == prefs.getString("tone", "") }
-        ?: ArticlePaper.WARM) }
+    var draft by remember { mutableStateOf(TypographyOptions.read(prefs, true)) }
+    val size = draft.size
+    val spacing = draft.spacing
+    val tone = ArticlePaper.valueOf(draft.paper)
     var typography by rememberSaveable { mutableStateOf(false) }
     val palette = Color(tone.ink)
     val article = entry.article
@@ -315,9 +316,7 @@ internal fun RssReading(entry: RssEntry, state: RssState, controller: RssControl
     val starred = state.mark(entry).starred
     val open: (String) -> Unit = { url -> if (!viewOriginal(context, url)) onLinkError("找不到可打开原文的应用") }
 
-    LaunchedEffect(size, spacing, tone) {
-        prefs.edit().putFloat("size", size).putFloat("spacing", spacing).putString("tone", tone.name).apply()
-    }
+
 
     Column(Modifier.fillMaxSize().background(Color(tone.paper))) {
         Box(Modifier.fillMaxWidth().padding(horizontal = 9.dp)) {
@@ -338,7 +337,7 @@ internal fun RssReading(entry: RssEntry, state: RssState, controller: RssControl
                         Modifier.padding(top = 12.dp), color = palette.copy(alpha = .77f), fontSize = 14.sp)
                     if (state.detailLoading) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 10.dp))
                     state.detailError?.let {
-                        TextButton(onClick = { controller.open(entry) }) { Text(it, color = palette) }
+                        TextButton(onClick = controller::retryDetail) { Text(it, color = palette) }
                     }
                 }
             }
@@ -389,20 +388,7 @@ internal fun RssReading(entry: RssEntry, state: RssState, controller: RssControl
         }
     }
 
-    if (typography) AlertDialog(onDismissRequest = { typography = false }, title = { Text("文章排版") },
-        text = {
-            Column {
-                Text("字号")
-                Slider(size, { size = it }, valueRange = 15f..27f)
-                Text("行距")
-                Slider(spacing, { spacing = it }, valueRange = 1.3f..2.1f)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    ArticlePaper.entries.forEach {
-                        FilterChip(selected = tone == it, onClick = { tone = it }, label = { Text(it.label) })
-                    }
-                }
-            }
-        }, confirmButton = { Button(onClick = { typography = false }) { Text("完成") } })
+    if (typography) DefaultTypography(true, { draft = it }) { typography = false }
 }
 
 @Composable

@@ -260,6 +260,21 @@ internal class ReaderStore(context: Context) {
         }
     }
 
+    fun valid(book: LocalBook): Boolean = runCatching {
+        val file = path(book)
+        if (!file.isFile || file.length() !in 1..EPUB_LIMIT) return false
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use {
+            val buffer = ByteArray(65536)
+            while (true) {
+                val length = it.read(buffer)
+                if (length < 0) break
+                digest.update(buffer, 0, length)
+            }
+        }
+        digest.digest().hex() == book.hash
+    }.getOrDefault(false)
+
     fun path(book: LocalBook) = File(folder(book.owner), "${book.hash}.epub")
     fun cover(book: LocalBook) = File(folder(book.owner), "${book.hash}.jpg").takeIf(File::isFile)
     fun remoteCover(book: ShelfBook) = File(folder(book.owner), "cover-${digest(book.privateCoverUrl ?: book.entryId)}.img")
@@ -299,7 +314,7 @@ internal class ReaderStore(context: Context) {
             val hash = transfer(pending)
             if (expectedHash != null && hash != expectedHash) throw IOException("EPUB 的 SHA-256 校验失败")
             val id = remoteId ?: "local-$hash"
-            shelf.file(account.id, id)?.let { if (it.hash == hash && path(it).isFile) return it }
+            shelf.file(account.id, id)?.let { if (it.hash == hash && valid(it)) return it }
             val publication = epub.open(pending)
             try {
                 coroutineContext.ensureActive()
@@ -323,7 +338,7 @@ internal class ReaderStore(context: Context) {
                     }
                 }
                 val final = path(record)
-                if (!pending.renameTo(final) && !final.isFile) throw IOException("无法保存 EPUB")
+                if (!pending.renameTo(final) && !valid(record)) throw IOException("无法保存 EPUB")
                 shelf.saveFile(record)
                 return record
             } finally {
