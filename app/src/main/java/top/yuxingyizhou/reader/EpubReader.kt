@@ -277,7 +277,7 @@ internal fun EpubReader(host: MainActivity, model: ReaderViewModel, user: Signed
             if (selection.remote == null) display(model.store.path(record))
             else {
                 transfer.value = 0f
-                model.store.withOnlineBook(user.api, selection, { transfer.value = it }) {
+                model.readOnline(user.api, selection, { transfer.value = it }) {
                     transfer.value = null
                     display(it)
                 }

@@ -202,7 +202,8 @@ internal fun copyEpub(input: InputStream, file: File, expectedBytes: Long? = nul
     if (expectedBytes != null && expectedBytes !in 1..EPUB_LIMIT) throw IOException("单份 EPUB 最多 30 MiB")
     val hash = MessageDigest.getInstance("SHA-256")
     var size = 0L
-    file.outputStream().buffered().use { output ->
+    var reported = -1L
+    file.outputStream().buffered(64 * 1024).use { output ->
         val buffer = ByteArray(64 * 1024)
         while (true) {
             val count = input.read(buffer)
@@ -213,7 +214,10 @@ internal fun copyEpub(input: InputStream, file: File, expectedBytes: Long? = nul
             }
             hash.update(buffer, 0, count)
             output.write(buffer, 0, count)
-            if (expectedBytes != null) onProgress(size.toFloat() / expectedBytes)
+            if (expectedBytes != null && size * 100 / expectedBytes != reported) {
+                reported = size * 100 / expectedBytes
+                onProgress(size.toFloat() / expectedBytes)
+            }
         }
     }
     if (size == 0L || (expectedBytes != null && size != expectedBytes)) throw IOException("EPUB 下载不完整")

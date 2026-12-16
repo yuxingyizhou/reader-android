@@ -1,5 +1,6 @@
 package top.yuxingyizhou.reader
 
+import androidx.activity.compose.setContent
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Uri
@@ -352,6 +353,55 @@ class OfflineReadingTest {
         assertTrue(store.path(downloaded).readBytes().contentEquals(epub))
     }
 
+    @Test
+    fun opensCloudChapterWithinFiveSeconds() {
+        val source = File.createTempFile("reader-speed-", ".epub", context.cacheDir)
+        val bytes = try { fixture(source, extraBytes = 3 * 1024 * 1024); source.readBytes() } finally { source.delete() }
+        val sha = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        val requests = java.util.concurrent.atomic.AtomicInteger()
+        val api = ReaderApi(transport = OkHttpClient.Builder().addInterceptor { chain ->
+            val content = chain.request().url.encodedPath.endsWith("/content")
+            if (content) {
+                requests.incrementAndGet()
+                Thread.sleep(1200)
+            }
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).message("OK")
+                .code(if (content) 200 else 503).body(bytes.toResponseBody()).build()
+        })
+        val owner = "speed-" + UUID.randomUUID()
+        val user = SignedIn(Account(owner, "test@example.invalid", System.currentTimeMillis()+60000), api)
+        val target = ReadingSelection(ShelfBook(owner,"entry","book","测试","作者",null,null,null,""),
+            RemoteFile("sample","sample.epub",bytes.size.toLong(),sha))
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            lateinit var model: ReaderViewModel
+            scenario.onActivity { model = androidx.lifecycle.ViewModelProvider(it)[ReaderViewModel::class.java] }
+            runBlocking { model.restoring.first { !it } }
+            scenario.onActivity { host ->
+                @Suppress("UNCHECKED_CAST")
+                val session = ReaderViewModel::class.java.getDeclaredField("active").apply { isAccessible=true }
+                    .get(model) as kotlinx.coroutines.flow.MutableStateFlow<SignedIn?>
+                host.setContent {
+                    val open = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+                    if (open.value) EpubReader(host,model,user,target) {}
+                    else androidx.compose.material3.Button(onClick={open.value=true}) {
+                        androidx.compose.material3.Text("打开测试 EPUB")
+                    }
+                }
+                session.value = user
+                if (InstrumentationRegistry.getArguments().getString("cold") != "1") model.prepareOnline(target)
+            }
+            val button = device.wait(Until.findObject(By.text("打开测试 EPUB")), 5000)
+            val start = android.os.SystemClock.elapsedRealtime()
+            val startedBeforeTap = requests.get()
+            button.click()
+            val visible = device.wait(Until.hasObject(By.text("查看脚注")), 6000)
+            val elapsed = android.os.SystemClock.elapsedRealtime() - start
+            android.util.Log.i("ReaderTiming","EPUB preload=$startedBeforeTap bytes=${bytes.size} clickToTextMs=$elapsed visible=$visible")
+            assertTrue("Chapter not visible within 5s ($elapsed ms)", visible && elapsed <= 5000)
+            assertEquals(1, requests.get())
+        }
+    }
+
     private fun tap(text: String) {
         val element = device.wait(Until.findObject(By.text(text)), 20_000)
         assertNotNull("Missing UI text: $text", element)
@@ -370,7 +420,7 @@ class OfflineReadingTest {
     }
 }
 
-internal fun fixture(file: File, bookTitle: String = "Reader 离线验收") {
+internal fun fixture(file: File, bookTitle: String = "Reader 离线验收", extraBytes: Int = 0) {
     ZipOutputStream(file.outputStream()).use { zip ->
         fun add(path: String, text: String, stored: Boolean = false) {
             val bytes = text.encodeToByteArray()
@@ -385,6 +435,7 @@ internal fun fixture(file: File, bookTitle: String = "Reader 离线验收") {
             zip.closeEntry()
         }
         add("mimetype", "application/epub+zip", true)
+        if (extraBytes > 0) add("META-INF/padding.txt", "x".repeat(extraBytes), true)
         add("META-INF/container.xml", """
           <?xml version="1.0" encoding="utf-8"?>
           <container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0">

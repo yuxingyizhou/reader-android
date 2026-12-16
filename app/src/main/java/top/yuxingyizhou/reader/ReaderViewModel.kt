@@ -130,6 +130,7 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
             withContext(Dispatchers.IO) { store.vault.clear() }
             expiration?.cancel()
             active.value = null
+            preview?.close()
             old.api.close()
             if (old.account.id==DEVICE) { config.edit().remove("device").apply(); return@perform }
             if (network.activeNetwork == null) return@perform
@@ -161,6 +162,30 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         }
     }
 
+    private var preview: OnlinePreview? = null
+
+    fun canPrepareOnline() = network.activeNetwork != null && !network.isActiveNetworkMetered
+
+    fun prepareOnline(target: ReadingSelection) {
+        val user = active.value ?: return
+        if (!usable(target.book) || target.remote == null || !canPrepareOnline() ||
+            preview?.matches(user.api, target) == true) return
+        preview?.close()
+        preview = OnlinePreview(viewModelScope, store, user.api, target)
+    }
+
+    suspend fun readOnline(api: ReaderApi, target: ReadingSelection, report: (Float) -> Unit,
+                           display: suspend (java.io.File) -> Unit) {
+        val prepared = preview
+        preview = null
+        if (prepared != null && prepared.matches(api, target)) {
+            prepared.consume(report, display)
+        } else {
+            prepared?.close()
+            store.withOnlineBook(api, target, report, display)
+        }
+    }
+
     fun versions(book: ShelfBook, result: (List<RemoteFile>) -> Unit) = perform {
         val user = current()
         require(user.account.id == book.owner)
@@ -183,6 +208,7 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
 
     fun download(book: ShelfBook, remote: RemoteFile, done: () -> Unit = {}) = perform {
         val user = current()
+        preview?.close()
         transfer.value = 0f
         try {
             withContext(Dispatchers.IO) {
@@ -265,6 +291,7 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
     }
 
     private suspend fun lock() {
+        preview?.close()
         seriesScope?.cancel()
         controller = null
         active.value?.let { it.api.close(); SeriesPlaybackService.revoke(it.account.id) }

@@ -337,12 +337,31 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
         val activeIds=remote.mapNotNull { it.bookId }.toSet()
         inProgressBooks(books, cloudProgress.filter { it.bookId in activeIds }, owner, online)
     }
+    val nextOnline = featured.firstOrNull()?.takeIf { it.reading?.remote != null || (it.reading == null && it.cloud?.uploadId != null) }
     var section by rememberSaveable { mutableStateOf(ShelfSection.BOOKS) }
     var query by rememberSaveable { mutableStateOf("") }
     var downloads by rememberSaveable { mutableStateOf(false) }
     var order by rememberSaveable { mutableStateOf(BookOrder.ADDED) }
     var selected by rememberSaveable { mutableStateOf(host.returnBook?.takeIf { host.target?.book?.owner == owner }) }
     var reading by remember { mutableStateOf(host.target?.takeIf { it.book.owner == owner }) }
+    var preparedVersion by remember(user.api, nextOnline?.cloud) { mutableStateOf<RemoteFile?>(null) }
+    LaunchedEffect(nextOnline, tab, selected, reading) {
+        if (nextOnline != null && reading == null && selected == null && tab == LibraryTab.HOME) {
+            kotlinx.coroutines.delay(400)
+            if (!model.canPrepareOnline()) return@LaunchedEffect
+            val target = nextOnline.reading ?: nextOnline.cloud?.let { cloud ->
+                val version = try {
+                    withContext(Dispatchers.IO) { user.api.readingVersion(cloud) }
+                } catch (failure: ApiFailure) {
+                    model.rejectSession(user.api, failure)
+                    null
+                } catch (_: java.io.IOException) { null } ?: return@LaunchedEffect
+                preparedVersion = version
+                ReadingSelection(nextOnline.display.remote ?: cloud.homeShelf(owner), version)
+            }
+            if (target != null) model.prepareOnline(target)
+        }
+    }
     androidx.compose.runtime.SideEffect {
         host.target = reading
         host.returnBook = selected
@@ -448,7 +467,8 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
                             openingBook = true
                             job.launch {
                                 try {
-                                    val matching = withContext(Dispatchers.IO) { user.api.readingVersion(cloud) }
+                                    val matching = preparedVersion?.takeIf { it.id == cloud.uploadId && it.hash == cloud.hash && nextOnline?.cloud == cloud }
+                                        ?: withContext(Dispatchers.IO) { user.api.readingVersion(cloud) }
                                     if (tab == LibraryTab.HOME && selected == null && reading == null) {
                                         if (matching != null) reading = ReadingSelection(shelf, matching).copy(resume = cloud)
                                         else openBook(book.display)
@@ -577,6 +597,10 @@ private fun BookDetail(book: DisplayBook, api: ReaderApi, model: ReaderViewModel
             requested = true
             model.versions(remote) { versions = it }
         }
+    }
+    LaunchedEffect(versions, valid) {
+        val candidate = versions?.firstOrNull { valid?.contains(it.hash) == false }
+        if (candidate != null && remote != null) model.prepareOnline(ReadingSelection(remote, candidate))
     }
     val transfer by model.transfer.collectAsState()
     Column(Modifier.fillMaxSize()) {
