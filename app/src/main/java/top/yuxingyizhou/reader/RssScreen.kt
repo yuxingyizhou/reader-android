@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -111,6 +112,7 @@ internal fun RssList(controller: RssController, state: RssState, list: LazyListS
     Column(Modifier.fillMaxSize().padding(horizontal = 22.dp)) {
         Row(Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("订阅", Modifier.weight(1f), fontSize = 38.sp, fontWeight = FontWeight.Bold)
+            controller.local?.let { LocalFeeds(it,controller,state) }
             IconButton(onClick = {
                 scope.launch { list.scrollToItem(0) }
                 controller.refresh()
@@ -236,6 +238,7 @@ internal fun RssList(controller: RssController, state: RssState, list: LazyListS
                         Checkbox(it.keepGroups, controller::keepGroups, enabled = !state.dialogBusy)
                         Text("保留原有分组")
                     }
+                    if (controller.local!=null && it.text.contains("http://")) Text("HTTP 订阅地址将升级为 HTTPS。")
                     it.preview?.let { preview ->
                         Text("可导入 ${preview.valid} 个 · 跳过 ${preview.skipped} 个 · 无效 ${preview.invalid} 个")
                         if (preview.groups != 0) Text("${preview.groups} 个分组", Modifier.padding(top = 6.dp))
@@ -296,6 +299,7 @@ internal enum class ArticlePaper(val label: String, val paper: Long, val ink: Lo
 
 @Composable
 internal fun RssReading(entry: RssEntry, state: RssState, controller: RssController,
+                        translator: TranslationManager? = null,
                         onLinkError: (String) -> Unit) {
     BackHandler(onBack = controller::close)
     val context = LocalContext.current
@@ -308,8 +312,25 @@ internal fun RssReading(entry: RssEntry, state: RssState, controller: RssControl
     val palette = Color(tone.ink)
     val article = entry.article
     val original = webAddress(article.url)
-    val blocks by produceState(emptyList<ArticleBlock>(), article) {
-        value = withContext(Dispatchers.Default) { articleBlocks(article) }
+    var ready by remember(article) { mutableStateOf<List<ArticleBlock>?>(null) }
+    LaunchedEffect(article) { ready=withContext(Dispatchers.Default) { articleBlocks(article) } }
+    val blocks=ready.orEmpty()
+    var translations by remember(article) { mutableStateOf<Map<Int,String>?>(null) }
+    var translating by remember(article) { mutableStateOf(false) }
+    var failure by remember(article) { mutableStateOf<String?>(null) }
+    LaunchedEffect(article,translating) {
+        if(!translating) return@LaunchedEffect
+        try {
+            val manager=translator ?: withContext(Dispatchers.IO) {
+                val service=TranslationVault(context).read().current
+                    ?: throw TranslationFailure("请先在设置中配置 RSS 翻译服务")
+                TranslationManager(service)
+            }
+            translations=manager.translate(article.title,blocks)
+        } catch(e: kotlinx.coroutines.CancellationException) { throw e }
+        catch(e: TranslationFailure) { failure=e.hint }
+        catch(_: Exception) { failure="翻译失败，请检查服务配置后重试" }
+        finally { translating=false }
     }
     val listState = rememberLazyListState()
     val group = state.sources.firstOrNull { it.id == entry.sourceId }?.group
@@ -324,7 +345,12 @@ internal fun RssReading(entry: RssEntry, state: RssState, controller: RssControl
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回订阅", tint = palette)
             }
             Text("阅读模式", Modifier.align(Alignment.Center), color = palette, fontSize = 15.sp)
+            TextButton({failure=null; translating=true},modifier=Modifier.align(Alignment.CenterEnd),
+                enabled=ready!=null && !state.detailLoading && !translating && translations==null) {
+                Text(if(translations==null) "翻译" else "已翻译",color=palette.copy(alpha=if(translating) .45f else 1f))
+            }
         }
+        failure?.let { Text(it,Modifier.padding(horizontal=24.dp,vertical=6.dp),color=palette) }
         LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 24.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
             item {
@@ -333,6 +359,10 @@ internal fun RssReading(entry: RssEntry, state: RssState, controller: RssControl
                         modifier = Modifier.padding(bottom = 10.dp)) }
                     Text(article.title, color = palette, fontSize = 30.sp, lineHeight = 39.sp,
                         fontWeight = FontWeight.Bold, fontFamily = FontFamily.Serif)
+                    translations?.get(-1)?.let {
+                        Text(it, Modifier.padding(top=8.dp),color=palette.copy(alpha=.8f),
+                            fontSize=24.sp,lineHeight=32.sp,fontWeight=FontWeight.SemiBold)
+                    }
                     Text(listOfNotNull(entry.sourceTitle, articleDate(article.publishedAt)).joinToString(" · "),
                         Modifier.padding(top = 12.dp), color = palette.copy(alpha = .77f), fontSize = 14.sp)
                     if (state.detailLoading) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 10.dp))
@@ -344,13 +374,23 @@ internal fun RssReading(entry: RssEntry, state: RssState, controller: RssControl
             if (blocks.isEmpty() && !state.detailLoading) item {
                 Text("此订阅源未提供正文", color = palette.copy(alpha = .77f))
             }
-            items(blocks) { block ->
+            itemsIndexed(blocks) { index,block ->
                 when (block) {
-                    is ArticleBlock.Picture -> AsyncImage(model = block.url, contentDescription = block.alt,
-                        modifier = Modifier.fillMaxWidth().aspectRatio(1.6f), contentScale = ContentScale.Fit)
+                    is ArticleBlock.Picture -> {
+                        var failed by remember(block.url) { mutableStateOf(false) }
+                        var attempt by remember(block.url) { mutableStateOf(0) }
+                        if (failed) TextButton({ attempt++; failed=false }) {
+                            Text((block.alt?.take(45)?.plus(" · ") ?: "")+"图片未加载，点击重试",color=palette)
+                        } else androidx.compose.runtime.key(attempt,block.url) {
+                            AsyncImage(model=block.url, imageLoader=RssImages.loader(context),
+                                contentDescription=block.alt,onError={ failed=true },
+                                modifier=Modifier.fillMaxWidth().aspectRatio(1.6f),contentScale=ContentScale.Fit)
+                        }
+                    }
                     is ArticleBlock.Paragraph -> {
                         val text = remember(block, palette, open) {
                             buildAnnotatedString {
+                                append(block.marker)
                                 block.spans.forEach { span ->
                                     if (span.url == null) append(span.text)
                                     else withLink(LinkAnnotation.Clickable(span.url,
@@ -359,12 +399,17 @@ internal fun RssReading(entry: RssEntry, state: RssState, controller: RssControl
                                 }
                             }
                         }
-                        val font = if (block.heading) size + 3 else size
+                        val font = if (block.heading) size + (6-block.level).coerceAtLeast(1) else size
                         Text(text, color = palette, fontSize = font.sp, lineHeight = (font * spacing).sp,
                             fontWeight = if (block.heading) FontWeight.SemiBold else FontWeight.Normal,
                             fontFamily = if (block.code) FontFamily.Monospace else FontFamily.Serif,
                             modifier = Modifier.fillMaxWidth().then(if (block.quote || block.code)
                                 Modifier.background(Color(tone.bar), RoundedCornerShape(8.dp)).padding(12.dp) else Modifier))
+                        translations?.get(index)?.let {
+                            Text(it,Modifier.padding(top=6.dp),color=palette.copy(alpha=.8f),
+                                fontSize=font.sp,lineHeight=(font*spacing).sp,
+                                fontWeight=if(block.heading) FontWeight.SemiBold else FontWeight.Normal)
+                        }
                     }
                 }
             }
@@ -408,7 +453,7 @@ private fun articleDate(value: String?): String? = value?.let {
     }.getOrNull()
 }
 
-private fun viewOriginal(context: Context, url: String) = runCatching {
+internal fun viewOriginal(context: Context, url: String) = runCatching {
     context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE))
 }.isSuccess
 
@@ -417,11 +462,12 @@ private fun shareArticle(context: Context, title: String, url: String) = runCatc
         .putExtra(Intent.EXTRA_TEXT, "$title\n$url"), "分享文章"))
 }.isSuccess
 
-internal data class ArticleSpan(val text: String, val url: String? = null)
+internal data class ArticleSpan(val text: String, val url: String? = null, val literal: Boolean = false)
 internal sealed interface ArticleBlock {
     data class Picture(val url: String, val alt: String?) : ArticleBlock
     data class Paragraph(val spans: List<ArticleSpan>, val heading: Boolean = false,
-                         val quote: Boolean = false, val code: Boolean = false) : ArticleBlock
+                         val quote: Boolean = false, val code: Boolean = false,
+                         val level: Int = 0, val marker: String = "") : ArticleBlock
 }
 
 internal fun articleBlocks(article: RssArticle): List<ArticleBlock> {
@@ -436,14 +482,30 @@ internal fun articleBlocks(article: RssArticle): List<ArticleBlock> {
     val result = mutableListOf<ArticleBlock>()
     val containerTags = setOf("main", "article", "section", "div", "figure", "ul", "ol", "table", "tbody", "thead")
     val headings = setOf("h1", "h2", "h3", "h4", "h5", "h6")
-    fun picture(node: Element) = webAddress(node.absUrl("src"))?.takeIf { it.startsWith("https://") }
+    fun picture(node: Element): ArticleBlock.Picture? {
+        if (node.attr("width")=="1" || node.attr("height")=="1") return null
+        val src=listOf("data-src","data-original","data-lazy-src","src").firstNotNullOfOrNull { attr ->
+            if (node.attr(attr).isBlank()) null else webAddress(node.absUrl(attr))
+        } ?: node.attr("srcset").substringBefore(',').trim().substringBefore(' ').takeIf(String::isNotBlank)
+            ?.let { webAddress(org.jsoup.internal.StringUtil.resolve(node.baseUri(),it)) }
+        return src?.replaceFirst(Regex("^http://"),"https://")
         ?.let { ArticleBlock.Picture(it, node.attr("alt").ifBlank { null }) }
+    }
     fun walk(parent: Element, depth: Int) {
         if (depth > 48) return
         val spans = mutableListOf<ArticleSpan>()
         fun flush(tag: String) {
             if (spans.any { it.text.isNotBlank() }) {
-                result += ArticleBlock.Paragraph(spans.toList(), tag in headings, tag == "blockquote", tag == "pre")
+                val listItem=if(tag=="li") parent else parent.parent()?.takeIf { it.normalName()=="li" && parent.elementSiblingIndex()==0 }
+                val marker=when(listItem?.parent()?.normalName()) {
+                    "ol" -> ((listItem.parent()?.attr("start")?.toIntOrNull() ?: 1)+listItem.elementSiblingIndex()).toString()+". "
+                    "ul" -> "• "
+                    else -> ""
+                }
+                result += ArticleBlock.Paragraph(spans.toList(), tag in headings,
+                    tag=="blockquote" || parent.parents().any { it.normalName()=="blockquote" },
+                    tag=="pre" || parent.hasClass("math") || parent.hasClass("katex"),
+                    tag.removePrefix("h").toIntOrNull() ?: 0,marker)
             }
             spans.clear()
         }
@@ -451,7 +513,12 @@ internal fun articleBlocks(article: RssArticle): List<ArticleBlock> {
             if (level > 48) return
             when (node) {
                 is TextNode -> spans += ArticleSpan(if (parent.normalName() == "pre") node.wholeText else node.text(), url)
-                is Element -> when (node.normalName()) {
+                is Element -> when (if(node.hasClass("math") || node.hasClass("katex") || node.hasClass("MathJax")) "math" else node.normalName()) {
+                    "code","kbd","samp","math","mjx-container" -> spans += ArticleSpan(node.wholeText(),url,true)
+                    "td","th" -> {
+                        if(spans.isNotEmpty()) spans += ArticleSpan(" │ ", literal=true)
+                        node.childNodes().forEach { inline(it,url,level+1) }
+                    }
                     "br" -> spans += ArticleSpan("\n", url)
                     "img" -> {
                         flush(parent.normalName())
@@ -472,5 +539,6 @@ internal fun articleBlocks(article: RssArticle): List<ArticleBlock> {
         flush(parent.normalName())
     }
     walk(document.body(), 0)
+    if (result.none { it is ArticleBlock.Picture }) webAddress(article.image)?.takeIf { it.startsWith("https://") }?.let { result.add(0,ArticleBlock.Picture(it,null)) }
     return result
 }

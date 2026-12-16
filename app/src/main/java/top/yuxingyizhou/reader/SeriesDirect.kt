@@ -24,7 +24,12 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-internal data class SeriesSource(val url: HttpUrl, val stamp: String?, val redirectOrigins: Set<String> = emptySet()) {
+internal data class SeriesSource(val url: HttpUrl, val stamp: String?, val redirectOrigins: Set<String> = emptySet(),
+                                 val localDav: Boolean = false, val progressUrl: String = url.toString()) {
+    // DAV and the object store have separate validator namespaces.
+    private val objectTag = java.util.concurrent.atomic.AtomicReference<String>()
+    fun acceptsObjectTag(tag: String?): Boolean = tag == null ||
+        objectTag.compareAndSet(null,tag) || objectTag.get()==tag
     val origin: String get() = originOf(url)
 }
 
@@ -61,11 +66,15 @@ internal class SeriesDirect(context: Context, private val owner: String,
         check(storage.edit().putString(label(source), value).commit())
     }
 
-    fun call(source: SeriesSource, range: String? = null): Call {
+    fun authorization(source: SeriesSource): String {
         val record = credential(source) ?: throw ApiFailure(422, "SERIES_DIRECT_LOGIN")
+        return Credentials.basic(record.getString("username"), record.getString("password"), Charsets.UTF_8)
+    }
+
+    fun call(source: SeriesSource, range: String? = null): Call {
         val request = Request.Builder().url(source.url).tag(SeriesSource::class.java, source)
             .header("Accept-Encoding", "identity")
-            .header("Authorization", Credentials.basic(record.getString("username"), record.getString("password"), Charsets.UTF_8))
+            .header("Authorization", authorization(source))
         if (range != null) request.header("Range", range)
         source.stamp?.takeIf { it.startsWith('"') && it.endsWith('"') }?.let { request.header("If-Match", it) }
         return transport.newCall(request.build())
@@ -77,8 +86,9 @@ internal class SeriesDirect(context: Context, private val owner: String,
         val source = request.tag(SeriesSource::class.java) ?: return response
         if (response.code !in listOf(301, 302, 303, 307, 308)) return response
         val target = response.header("Location")?.let(source.url::resolve) ?: return response
+        val mobileCloud = source.localDav && target.port == 443 && target.host.endsWith(".cmecloud.cn")
         if (!target.isHttps || target.username.isNotEmpty() || target.password.isNotEmpty() || target.fragment != null ||
-            originOf(target) !in source.redirectOrigins) return response
+            (!mobileCloud && originOf(target) !in source.redirectOrigins)) return response
         response.close()
         return chain.proceed(request.newBuilder().url(target).removeHeader("Authorization")
             .removeHeader("Cookie").removeHeader("If-Match").build())
@@ -86,14 +96,17 @@ internal class SeriesDirect(context: Context, private val owner: String,
 
     fun check(response: Response, source: SeriesSource): Response {
         val stamp = source.stamp
+        val redirected = response.request.url != source.url
         val actual = if (stamp?.startsWith('"') == true || stamp?.startsWith("W/") == true) response.header("ETag")
             else response.header("Last-Modified")
         val failure = when {
             response.code in 300..399 -> "SERIES_DIRECT_REDIRECT"
             response.code == 401 || response.code == 403 -> "SERIES_DIRECT_LOGIN"
-            response.code == 412 || response.code == 416 || stamp != null && actual != null && stamp != actual -> "SERIES_FILE_CHANGED"
+            response.code == 412 || response.code == 416 -> "SERIES_FILE_CHANGED"
             response.code == 404 -> "SERIES_FILE_MISSING"
             !response.isSuccessful -> "SERIES_DIRECT_UNAVAILABLE"
+            redirected && !source.acceptsObjectTag(response.header("ETag") ?: response.header("Last-Modified")) -> "SERIES_FILE_CHANGED"
+            !redirected && stamp != null && actual != null && stamp != actual -> "SERIES_FILE_CHANGED"
             else -> null
         }
         if (failure != null) {
@@ -144,7 +157,7 @@ internal class SeriesDirect(context: Context, private val owner: String,
         return File(downloads, "$name.${if (asset.kind == SeriesKind.PDF) "pdf" else "mp3"}")
     }
 
-    private fun credential(source: SeriesSource): JSONObject? = runCatching {
+    internal fun credential(source: SeriesSource): JSONObject? = runCatching {
         val bytes = Base64.decode(storage.getString(label(source), null) ?: return null, Base64.NO_WRAP)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, keys().getKey(KEY_ALIAS, null) as SecretKey, GCMParameterSpec(128, bytes, 0, 12))

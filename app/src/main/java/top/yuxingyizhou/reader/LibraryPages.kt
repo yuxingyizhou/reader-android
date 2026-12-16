@@ -39,7 +39,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
+import kotlin.math.roundToInt
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -209,10 +209,12 @@ internal fun LibrarySearch(query: String, change: (String) -> Unit, books: List<
 }
 
 @Composable
-internal fun ReaderSettings(account: Account, busy: Boolean, downloads: () -> Unit, importBook: () -> Unit,
+internal fun ReaderSettings(account: Account, local: LocalLibrary?, busy: Boolean, downloads: () -> Unit, importBook: () -> Unit,
                             rss: () -> Unit, signOut: () -> Unit) {
     val palette = MaterialTheme.colorScheme
     val context = LocalContext.current
+    var translationOpen by remember { mutableStateOf(false) }
+    if (translationOpen) TranslationDialog { translationOpen=false }
     val settings = remember { context.getSharedPreferences("series-style", 0) }
     var speed by remember { mutableFloatStateOf(settings.getFloat("speed", 1f)) }
     var zoom by remember { mutableFloatStateOf(settings.getFloat("zoom", 1f)) }
@@ -228,16 +230,17 @@ internal fun ReaderSettings(account: Account, busy: Boolean, downloads: () -> Un
                         color = palette.onSecondaryContainer)
                 }
                 Column(Modifier.weight(1f).padding(start = 13.dp)) {
-                    Text(context.getSharedPreferences("reader-site", 0).getString("origin", null) ?: "Reader 账户", fontWeight = FontWeight.SemiBold)
+                    Text(if (account.id==DEVICE) "本机书架" else context.getSharedPreferences("reader-site", 0).getString("origin", null) ?: "Reader 账户", fontWeight = FontWeight.SemiBold)
                     Text(account.email, color = palette.onSurfaceVariant, fontSize = 13.sp,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             }
             HorizontalDivider(Modifier.padding(horizontal = 15.dp))
             TextButton(onClick = signOut, enabled = !busy, modifier = Modifier.padding(start = 8.dp)) {
-                Text("退出登录")
+                Text(if (account.id==DEVICE) "返回登录页" else "退出登录")
             }
-            Text("切换服务器请先退出，本站离线资料会保留", Modifier.padding(12.dp), fontSize = 12.sp)
+            local?.let { LocalSettings(it) }
+            Text("本机和各站账号的数据独立保留", Modifier.padding(12.dp), fontSize = 12.sp)
 
         }
         SettingsHeading("阅读偏好")
@@ -245,6 +248,8 @@ internal fun ReaderSettings(account: Account, busy: Boolean, downloads: () -> Un
             SettingRow("图书排版", "字号、行距、纸色与翻页") { defaults = false }
             HorizontalDivider(Modifier.padding(horizontal = 15.dp))
             SettingRow("文章排版", "字号、行距与纸色") { defaults = true }
+            HorizontalDivider(Modifier.padding(horizontal = 15.dp))
+            SettingRow("RSS 翻译服务", "配置密钥和默认翻译服务") { translationOpen=true }
         }
         SettingsHeading("专栏与外观")
         SectionCard {
@@ -283,8 +288,7 @@ internal fun DefaultTypography(article: Boolean, preview: ((TypographyOptions) -
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences(if (article) "rss-style" else "reading-style", Context.MODE_PRIVATE) }
     val original = remember { TypographyOptions.read(prefs, article) }
-    val sizeRange = original.sizeRange
-    val lines = original.lines
+    val scale = if (article) 1f else 16f
     var size by remember { mutableFloatStateOf(original.size) }
     var spacing by remember { mutableFloatStateOf(original.spacing) }
     var paper by remember { mutableStateOf(original.paper) }
@@ -295,10 +299,12 @@ internal fun DefaultTypography(article: Boolean, preview: ((TypographyOptions) -
     AlertDialog(onDismissRequest = cancel, title = { Text(if (article) "文章排版" else "图书排版") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
-                Text("字号")
-                Slider(size, { size = it }, valueRange = sizeRange)
-                Text("行距")
-                Slider(spacing, { spacing = it }, valueRange = lines)
+                NumberSetting("字号", (size * scale).roundToInt(),
+                    if (article) 15..27 else 13..32, { if (article) "$it sp" else "$it 号" }) {
+                    size = it / scale
+                }
+                NumberSetting("行距", (spacing * 20).roundToInt(), if (article) 26..42 else 24..44,
+                    { String.format(java.util.Locale.ROOT, "%.2f 倍", it / 20f) }) { spacing = it / 20f }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf("WARM" to "暖白", "WHITE" to "白纸", "NIGHT" to "夜间").forEach { (value, label) ->
                         FilterChip(paper == value, { paper = value }, { Text(label) })
@@ -347,4 +353,14 @@ private fun SettingRow(title: String, subtitle: String, enabled: Boolean = true,
 @Composable
 private fun PageTitle(text: String, modifier: Modifier = Modifier) {
     Text(text, modifier, fontSize = 30.sp, fontFamily = FontFamily.Serif, fontWeight = FontWeight.SemiBold)
+}
+
+@Composable
+private fun NumberSetting(label: String, value: Int, range: IntRange, format: (Int) -> String, change: (Int) -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.weight(1f))
+        TextButton({ change(value - 1) }, enabled = value > range.first) { Text("−", fontSize = 22.sp) }
+        Text(format(value), fontWeight = FontWeight.SemiBold)
+        TextButton({ change(value + 1) }, enabled = value < range.last) { Text("+", fontSize = 22.sp) }
+    }
 }

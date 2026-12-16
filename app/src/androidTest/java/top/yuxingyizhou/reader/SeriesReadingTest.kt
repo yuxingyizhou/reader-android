@@ -54,17 +54,20 @@ class SeriesReadingTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val source = SeriesSource("https://list.example.test/dav/part.pdf".toHttpUrl(), "\"v1\"")
         val bytes = byteArrayOf(1, 2, 3, 4, 5)
+        var host = "storage.example.test"
+        var objectVersion = "\"cdn-v1\""
         var redirect = true
         var requests = 0
         val direct = SeriesDirect(context, UUID.randomUUID().toString(), OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
             requests++
-            if (request.url.host == "storage.example.test") {
+            if (request.url.host == host) {
                 assertNull(request.header("Authorization"))
+                assertNull(request.header("If-Match"))
                 assertNull(request.header("Cookie"))
                 assertEquals("bytes=0-2", request.header("Range"))
                 return@addInterceptor Response.Builder().request(request).protocol(Protocol.HTTP_1_1).message("Partial")
-                    .code(206).header("Content-Range", "bytes 0-2/5").header("ETag", "\"v1\"")
+                    .code(206).header("Content-Range", "bytes 0-2/5").header("ETag", objectVersion)
                     .body(bytes.copyOfRange(0, 3).toResponseBody()).build()
             }
             assertEquals(source.url, request.url)
@@ -74,7 +77,7 @@ class SeriesReadingTest {
             val response = Response.Builder().request(request).protocol(Protocol.HTTP_1_1).message("Fixture")
             if (redirect) {
                 assertEquals("bytes=0-2", request.header("Range"))
-                response.code(302).header("Location", "https://storage.example.test/file").body("".toResponseBody()).build()
+                response.code(302).header("Location", "https://$host/file").body("".toResponseBody()).build()
             } else {
                 assertNull(request.header("Range"))
                 response.code(200).header("ETag", "\"v1\"").body(bytes.toResponseBody()).build()
@@ -90,6 +93,14 @@ class SeriesReadingTest {
             assertArrayEquals(bytes.copyOfRange(0, 3), checkNotNull(it.body).bytes())
         }
         assertEquals(3, requests)
+        val local = source.copy(localDav=true)
+        host="untrusted-cmecloud.cn"
+        direct.call(local,"bytes=0-2").execute().use { assertEquals(302,it.code) }
+        host="files.eos.cmecloud.cn"
+        direct.check(direct.call(local,"bytes=0-2").execute(),local).use { assertEquals(206,it.code) }
+        objectVersion="\"cdn-v2\""
+        val changed=runCatching { direct.check(direct.call(local,"bytes=0-2").execute(),local) }.exceptionOrNull()
+        assertEquals("SERIES_FILE_CHANGED",(changed as? ApiFailure)?.code)
         redirect = false
         val asset = SeriesAsset("a".repeat(32), SeriesKind.PDF, bytes.size.toLong(), true, SeriesProgress(0.0, false, 0), source)
         direct.download(asset)

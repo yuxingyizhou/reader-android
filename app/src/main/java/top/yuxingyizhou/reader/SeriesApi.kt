@@ -34,9 +34,11 @@ internal class SeriesApi(context: Context, private val owner: String, private va
     val origin get() = api.origin
     val preferences = context.getSharedPreferences("series-style", Context.MODE_PRIVATE)
     val direct = SeriesDirect(context, owner)
+    val local = api.local?.let { LocalSeries(it,direct) }
     private val cache = context.getSharedPreferences("series-index", Context.MODE_PRIVATE)
 
     fun list(refresh: Boolean = true, force: Boolean = false): SeriesIndex {
+        local?.let { return it.list(force) }
         val path = "/api/series"
         val (listed, offline) = data(path)
         val configured = listed.stringOrNull("root") != null
@@ -66,6 +68,7 @@ internal class SeriesApi(context: Context, private val owner: String, private va
     }
 
     fun detail(id: String, fresh: Boolean = false): SeriesDetail {
+        local?.let { return it.detail(id) }
         val result = data("/api/series/${validateSeriesId(id)}", fresh).first
         if (result.getString("id") != id) throw IOException("专栏资料已变化")
         val chapters = result.getJSONArray("chapters").objects().map {
@@ -78,6 +81,7 @@ internal class SeriesApi(context: Context, private val owner: String, private va
     }
 
     fun save(asset: SeriesAsset, value: SeriesProgress): SeriesProgress {
+        local?.let { return it.save(asset,value) }
         val request = JSONObject().put("kind", asset.kind.wire)
             .put("position", if (asset.kind == SeriesKind.PDF) value.position.toInt() else value.position)
             .put("complete", value.complete).put("revision", value.revision)
@@ -148,8 +152,8 @@ internal class SeriesApi(context: Context, private val owner: String, private va
 internal fun seriesProblem(error: Throwable, fallback: String): String =
     when ((error as? ApiFailure)?.code) {
         "SERIES_RECONNECT" -> "请在网页端重新连接 OpenList"
-        "SERIES_FILE_MISSING", "SERIES_FILE_CHANGED" -> "文件已变化，请在网页端重新扫描专栏"
-        "SERIES_RANGE_UNAVAILABLE" -> "媒体无法分段读取，请检查网页端的 OpenList 配置"
+        "SERIES_FILE_MISSING", "SERIES_FILE_CHANGED" -> "文件已变化，请返回专栏列表刷新"
+        "SERIES_RANGE_UNAVAILABLE" -> "媒体无法分段读取，请检查 OpenList 配置"
         "SERIES_DIRECT_RANGE" -> "OpenList 不支持分段读取，可以先下载文件"
         "SERIES_DIRECT_LOGIN" -> "请检查本机保存的 OpenList 只读账号"
         "SERIES_DIRECT_REDIRECT" -> "OpenList 重定向了文件，请检查 WebDAV 直出设置"

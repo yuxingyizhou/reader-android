@@ -94,7 +94,8 @@ class RssReadingTest {
                 device.pressBack()
                 tap("未读")
                 assertTrue(device.wait(Until.hasObject(By.text("较早的一篇")), 20_000))
-                assertFalse(device.hasObject(By.text("较新的一篇")))
+                assertTrue(device.wait(Until.gone(By.text("较新的一篇")), 5_000))
+                assertTrue(device.hasObject(By.text("较早的一篇")))
                 tap("收藏")
                 tap("较新的一篇")
                 tap("已收藏")
@@ -130,6 +131,49 @@ class RssReadingTest {
         assertEquals("https://fixture.example.invalid/original", spans.single { it.text == "查看" }.url)
         assertEquals(null, spans.single { it.text == "无效链接" }.url)
         assertEquals("https://fixture.example.invalid/cover.png", blocks.filterIsInstance<ArticleBlock.Picture>().single().url)
+    }
+
+    @Test fun translationIsPageScopedAndRetryable() {
+        val server=RssFixture()
+        val calls=java.util.concurrent.atomic.AtomicInteger()
+        val manager=fakeTranslator(TranslationConfig(Translator.GOOGLE,key="test")) { _,_ ->
+            if(calls.incrementAndGet()==1) 429 to "{}"
+            else 200 to googleResult(listOf("Translated title","Translated paragraph"))
+        }
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            activity.onActivity { host ->
+                host.setContent {
+                    val scope=rememberCoroutineScope()
+                    val controller=remember { RssController(server.api,scope) { throw AssertionError(it) } }
+                    val state by controller.state.collectAsStateWithLifecycle()
+                    val scroll=rememberLazyListState()
+                    MaterialTheme {
+                        val selected=state.selected
+                        if(selected==null) RssList(controller,state,scroll)
+                        else key(selected.key) { RssReading(selected,state,controller,manager) {} }
+                    }
+                }
+            }
+            fun visible(text: String) = assertTrue(text,device.wait(Until.hasObject(By.text(text)),20_000))
+            tap("较新的一篇")
+            visible("用来验证的原生正文。")
+            tap("翻译")
+            visible("请求频率或服务额度受限，请稍后重试")
+            visible("用来验证的原生正文。")
+            tap("翻译")
+            visible("Translated title")
+            visible("Translated paragraph")
+            visible("用来验证的原生正文。")
+            device.pressBack()
+            visible("较早的一篇")
+            tap("较新的一篇")
+            visible("用来验证的原生正文。")
+            assertFalse(device.hasObject(By.text("Translated title")))
+            assertEquals(2,calls.get())
+            tap("翻译")
+            visible("Translated paragraph")
+            assertEquals(3,calls.get())
+        }
     }
 
     private fun tap(text: String) {

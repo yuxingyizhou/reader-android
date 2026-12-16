@@ -118,16 +118,16 @@ private class PdfRange(private val api: SeriesApi, private val asset: SeriesAsse
     companion object { private const val BLOCK = 256L * 1024 }
 }
 
-private data class PdfPageSize(val width: Int, val height: Int)
-private data class PdfCrop(val left: Float, val right: Float)
-private data class PdfTile(
+internal data class PdfPageSize(val width: Int, val height: Int)
+internal data class PdfCrop(val left: Float, val right: Float)
+internal data class PdfTile(
     val page: Int, val top: Int, val height: Int, val pageHeight: Int,
     val scale: Float, val width: Int, val cropLeft: Float
 )
 private data class PdfAnchor(val page: Int, val offset: Double)
 private const val TILE_HEIGHT = 640
 
-private fun pdfTiles(pages: List<PdfPageSize>, viewport: Int, zoom: Float, crops: Map<Int, PdfCrop>): List<PdfTile> =
+internal fun pdfTiles(pages: List<PdfPageSize>, viewport: Int, zoom: Float, crops: Map<Int, PdfCrop>): List<PdfTile> =
     buildList {
         for ((index, size) in pages.withIndex()) {
             val page = index + 1
@@ -142,7 +142,7 @@ private fun pdfTiles(pages: List<PdfPageSize>, viewport: Int, zoom: Float, crops
         }
     }
 
-private class SeriesPdfDocument(private val renderer: PdfRenderer, private val thread: HandlerThread? = null,
+internal class SeriesPdfDocument private constructor(private val renderer: PdfRenderer, private val thread: HandlerThread? = null,
                                 private val callback: PdfRange? = null) : Closeable {
     @Synchronized
     fun pageSizes(): List<PdfPageSize> {

@@ -218,6 +218,7 @@ private fun SignIn(busy: Boolean, submit: (String, String) -> Unit, site: Server
         Text("朝生暮死", color = MaterialTheme.colorScheme.primary, fontFamily = FontFamily.Serif, fontSize = 42.sp)
         Spacer(Modifier.height(8.dp))
         Text("登录 Reader 书架", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 17.sp)
+        TextButton(model::device,enabled = !busy) { Text("仅在本机使用 · 无需登录") }
         var address by remember { mutableStateOf(site?.origin.orEmpty()) }
         var editing by remember { mutableStateOf(site == null) }
         var accepted by remember(address) { mutableStateOf(false) }
@@ -260,8 +261,10 @@ private fun SignIn(busy: Boolean, submit: (String, String) -> Unit, site: Server
 
 internal data class DisplayBook(val remote: ShelfBook?, val local: List<OfflineBook>) {
     val key get() = remote?.entryId ?: local.first().entryId ?: local.first().id
-    val title get() = remote?.title ?: local.first().title
-    val author get() = remote?.author ?: local.first().author
+    private val edited get() = local.firstOrNull { it.edited }
+    val intro get() = edited?.intro ?: remote?.intro ?: local.firstOrNull()?.intro
+    val title get() = edited?.title ?: remote?.title ?: local.first().title
+    val author get() = edited?.author ?: remote?.author ?: local.first().author
 }
 
 private enum class LibraryTab(val label: String) {
@@ -272,7 +275,19 @@ private enum class LibraryTab(val label: String) {
 private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, busy: Boolean) {
     val owner = user.account.id
     val remote by remember(owner) { model.store.shelf.shelf(owner) }.collectAsStateWithLifecycle(emptyList())
-    val offline by remember(owner) { model.store.shelf.files(owner) }.collectAsStateWithLifecycle(emptyList())
+    val storedFiles by remember(owner) { model.store.shelf.files(owner) }.collectAsStateWithLifecycle(emptyList())
+    val db=checkNotNull(user.api.local)
+    val epoch by db.changes.collectAsStateWithLifecycle()
+    val details by produceState<Map<String,org.json.JSONObject>>(emptyMap(),owner,epoch,storedFiles) {
+        value=withContext(Dispatchers.IO) {
+            storedFiles.mapNotNull { it.entryId }.distinct().mapNotNull { id->db.get("book:"+id)?.let { id to it } }.toMap()
+        }
+    }
+    val offline=storedFiles.map { file ->
+        val d=details[file.entryId]
+        if(d==null)file else file.copy(title=d.optString("title",file.title),author=d.stringOrNull("author")?:file.author,
+            intro=d.stringOrNull("intro")?:file.intro,edited=true)
+    }
     val online by remember(owner) { model.store.shelf.onlineHistory(owner) }.collectAsStateWithLifecycle(emptyList())
     val books = remember(remote, offline, online) {
         val files = offline.groupBy(OfflineBook::entryId)
@@ -305,7 +320,7 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
     var tab by rememberSaveable { mutableStateOf(LibraryTab.HOME) }
     val refreshId by model.refreshId.collectAsStateWithLifecycle()
     val cloudProgress by produceState<List<RemoteReadingProgress>>(user.api.lastReading, user.api, refreshId, tab) {
-        if (tab != LibraryTab.HOME) return@produceState
+        if (owner == DEVICE || tab != LibraryTab.HOME) return@produceState
         if (host.getSystemService(ConnectivityManager::class.java).activeNetwork != null) {
             try {
                 value = withContext(Dispatchers.IO) { user.api.recentReading() }.also { user.api.lastReading = it }
@@ -318,7 +333,10 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
             }
         }
     }
-    val featured = remember(books, cloudProgress, owner, online) { inProgressBooks(books, cloudProgress, owner, online) }
+    val featured = remember(books, cloudProgress, owner, online,remote) {
+        val activeIds=remote.mapNotNull { it.bookId }.toSet()
+        inProgressBooks(books, cloudProgress.filter { it.bookId in activeIds }, owner, online)
+    }
     var section by rememberSaveable { mutableStateOf(ShelfSection.BOOKS) }
     var query by rememberSaveable { mutableStateOf("") }
     var downloads by rememberSaveable { mutableStateOf(false) }
@@ -363,8 +381,13 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
             audio.close()
         }
     }
-    LaunchedEffect(tab) {
-        if (tab == LibraryTab.SERIES) series.start()
+
+    LaunchedEffect(tab, epoch) {
+        if (tab == LibraryTab.RSS && epoch>0 && rssState.selected==null) rss.reload()
+        if (tab == LibraryTab.SERIES) {
+            series.start()
+            if (epoch>0 && !seriesState.inDirectory) series.home()
+        }
     }
 
     LaunchedEffect(rssState.message) {
@@ -459,7 +482,7 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
                     series.directory(id, chapter, kind)
                 }
                 LibraryTab.SEARCH -> LibrarySearch(query, { query = it }, books, model.store, user.api, openBook)
-                LibraryTab.SETTINGS -> ReaderSettings(user.account, busy,
+                LibraryTab.SETTINGS -> ReaderSettings(user.account, user.api.local, busy,
                     downloads = { section = ShelfSection.BOOKS; downloads = true; tab = LibraryTab.BOOKS },
                     importBook = importBook, rss = { tab = LibraryTab.RSS }, signOut = model::signOut)
             }
@@ -506,6 +529,42 @@ private fun SubscriptionIcon() {
 @Composable
 private fun BookDetail(book: DisplayBook, api: ReaderApi, model: ReaderViewModel, busy: Boolean,
                        back: () -> Unit, read: (ReadingSelection) -> Unit) {
+    var editing by remember(book.key) { mutableStateOf<OfflineBook?>(null) }
+    editing?.let { file ->
+        var title by rememberSaveable(file.hash) { mutableStateOf(if (file.edited) file.title else book.remote?.title ?: file.title) }
+        var author by rememberSaveable(file.hash) { mutableStateOf(if (file.edited) file.author else book.remote?.author ?: file.author) }
+        var intro by rememberSaveable(file.hash) { mutableStateOf(if (file.edited) file.intro.orEmpty() else book.remote?.intro ?: file.intro.orEmpty()) }
+        var category by rememberSaveable(file.hash) { mutableStateOf("") }
+        var tags by rememberSaveable(file.hash) { mutableStateOf("") }
+        var ready by remember(file.hash) { mutableStateOf(file.entryId==null) }
+        LaunchedEffect(file.hash){
+            val data=withContext(Dispatchers.IO){ api.local?.get("book:"+file.entryId) }
+            category=data?.stringOrNull("category").orEmpty()
+            val list=data?.optJSONArray("tags")
+            tags=if(list==null) "" else (0 until list.length()).joinToString("，"){list.getString(it)}
+            ready=true
+        }
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { if (!busy) editing = null },
+            title = { Text(if(file.entryId==null)"编辑本机资料" else "编辑书籍资料") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(title, { title = it.take(if(file.entryId==null)200 else 120) }, label = { Text("书名") }, singleLine = true)
+                    OutlinedTextField(author, { author = it.take(if(file.entryId==null)200 else 100) }, label = { Text("作者") }, singleLine = true)
+                    if(file.entryId!=null && ready){
+                        OutlinedTextField(category,{category=it.take(60)},label={Text("分类")},singleLine=true)
+                        OutlinedTextField(tags,{tags=it.take(300)},label={Text("标签，用逗号分隔")},singleLine=true)
+                    }
+                    OutlinedTextField(intro, { intro = it.take(if(file.entryId==null)6000 else 4000) }, label = { Text("简介") }, minLines = 3, maxLines = 7)
+                }
+            },
+            confirmButton = {
+                Button({ model.editBook(file, title, author, intro, category,tags) { editing = null } },
+                    enabled = ready && !busy && title.isNotBlank() && (file.entryId==null || (author.isNotBlank() && author.length<=100 && title.length<=120 && intro.length<=4000))) { Text("保存") }
+            },
+            dismissButton = { TextButton({ editing = null }, enabled = !busy) { Text("取消") } }
+        )
+    }
     var repair by remember(book.key) { mutableStateOf(0) }
     val valid by produceState<Set<String>?>(null, book.local, repair) {
         value = withContext(Dispatchers.IO) { book.local.filter { model.store.valid(it.fileRecord()) }.map { it.hash }.toSet() }
@@ -533,9 +592,11 @@ private fun BookDetail(book: DisplayBook, api: ReaderApi, model: ReaderViewModel
                     if (book.author.isNotBlank()) Text(book.author, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
                 }
             }
-            book.remote?.intro?.let { Text(it, Modifier.padding(top = 22.dp), color = MaterialTheme.colorScheme.onSurfaceVariant, lineHeight = 24.sp) }
+            book.intro?.takeIf(String::isNotBlank)?.let { Text(it, Modifier.padding(top = 22.dp), color = MaterialTheme.colorScheme.onSurfaceVariant, lineHeight = 24.sp) }
             HorizontalDivider(Modifier.padding(vertical = 22.dp))
             for (file in book.local) {
+                if (book.local.size > 1) Text(file.title + " · " + file.author)
+                TextButton({ editing = file }, enabled = !busy) { Text(if(file.entryId==null)"编辑本机资料" else "编辑书籍资料") }
                 if (valid?.contains(file.hash) != true) {
                     Text(if (valid == null) "正在校验文件…" else "本地文件缺失或损坏，请重新下载或导入")
                     continue
@@ -547,7 +608,7 @@ private fun BookDetail(book: DisplayBook, api: ReaderApi, model: ReaderViewModel
                     }
                     Button(onClick = { read(ReadingSelection(file.fileRecord())) }) { Text("阅读") }
                 }
-                if (file.imported) {
+                if (file.imported && file.owner != DEVICE && file.entryId==null) {
                     TextButton(onClick = { model.upload(file.fileRecord()) }, enabled = !busy) { Text("上传到 Reader") }
                 }
             }

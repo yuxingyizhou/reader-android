@@ -45,6 +45,11 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
             .also { controller = it }
     }
 
+    fun device() {
+        config.edit().putBoolean("device",true).apply()
+        activate(SignedIn(Account(DEVICE,"仅保存在此设备",Long.MAX_VALUE),ReaderApi()))
+    }
+
     fun connect(address: String) = perform {
         if (active.value != null) return@perform
         val site = withContext(Dispatchers.IO) { discover(address) }
@@ -76,6 +81,7 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         network.registerDefaultNetworkCallback(callback)
         perform {
             try {
+                if (config.getBoolean("device",false)) { device(); return@perform }
                 val stored = withContext(Dispatchers.IO) {
                     store.clearTemporaryBooks()
                     server.value?.let { store.vault.read(it) }
@@ -125,6 +131,7 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
             expiration?.cancel()
             active.value = null
             old.api.close()
+            if (old.account.id==DEVICE) { config.edit().remove("device").apply(); return@perform }
             if (network.activeNetwork == null) return@perform
             try {
                 withContext(Dispatchers.IO) { ReaderApi(old.api.cookies(), server = old.api.server).signOut() }
@@ -134,10 +141,12 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         }
     }
 
-    fun refresh() = perform { update(current()) }
+    fun refresh() = perform { if (current().account.id!=DEVICE) update(current()) else notice.value="已显示本机书架" }
 
     fun checkOnResume() {
         val user = active.value ?: return
+        user.api.local?.schedule(true)
+        if (user.account.id==DEVICE) return
         refreshId.value++
         if (network.activeNetwork == null || background?.isActive == true) return
         background = viewModelScope.launch {
@@ -187,8 +196,30 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
 
     fun import(uri: Uri, name: String) = perform {
         val user = current()
-        withContext(Dispatchers.IO) { store.import(user.account, uri, name) }
-        notice.value = "EPUB 已加入本机书架"
+        val api=user.api.takeUnless { user.account.id==DEVICE }
+        withContext(Dispatchers.IO) { store.import(user.account, uri, name, api) }
+        if(api==null) notice.value="EPUB 已加入本机书架"
+        else try {
+            update(user)
+            api.local?.schedule(true)
+            notice.value="EPUB 已上传并加入书架"
+        } catch(e:CancellationException){throw e}
+        catch(_:Exception){notice.value="已上传，书架刷新失败，请在书架重试刷新"}
+    }
+
+    fun editBook(file: OfflineBook, title: String, author: String, intro: String, category:String,tags:String, done: () -> Unit) = perform {
+        val user=current()
+        val owner = user.account.id
+        require(file.owner == owner && title.isNotBlank())
+        check(store.shelf.editBook(owner, file.id, file.hash, title.trim(), author.trim(), intro.trim()) == 1)
+        if(file.entryId!=null && owner!=DEVICE)withContext(Dispatchers.IO){
+            user.api.local?.save("book:"+file.entryId,org.json.JSONObject().put("title",title.trim())
+                .put("author",author.trim()).put("intro",intro.trim()).put("category",category.trim())
+                .put("tags",org.json.JSONArray(tags.split(',', '，').map{it.trim()}.filter{it.isNotBlank()}.distinct())))
+            user.api.local?.let { it.changes.value++ }
+        }
+        done()
+        notice.value = "资料已保存"
     }
 
     fun upload(book: LocalBook) = perform {
@@ -244,8 +275,13 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
 
     private fun activate(user: SignedIn) {
         expiration?.cancel()
+        if (user.api.local==null) user.api.local = LocalLibrary(getApplication(), user.account.id,
+            user.api.takeUnless { user.account.id==DEVICE })
+        user.api.local?.let(::scheduleFeeds)
+        user.api.local?.schedule(true)
         active.value = user
         series(user).retrySync()
+        if (user.account.id==DEVICE) return
         expiration = viewModelScope.launch {
             delay((user.account.expires - System.currentTimeMillis()).coerceAtLeast(0))
             if (active.value == user) {

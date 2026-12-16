@@ -45,7 +45,8 @@ internal data class ShelfBook(
 @Entity(primaryKeys = ["owner", "id"])
 internal data class LocalBook(
     val owner: String, val id: String, val entryId: String?, val bookId: String?,
-    val hash: String, val filename: String, val title: String, val author: String, val imported: Boolean
+    val hash: String, val filename: String, val title: String, val author: String, val imported: Boolean,
+    val intro: String? = null, @androidx.room.ColumnInfo(defaultValue = "0") val edited: Boolean = false
 )
 
 @Entity(primaryKeys = ["owner", "id", "hash"])
@@ -77,9 +78,9 @@ internal data class ReadingSelection(val book: LocalBook, val remote: RemoteFile
 internal data class OfflineBook(
     val owner: String, val id: String, val entryId: String?, val bookId: String?,
     val hash: String, val filename: String, val title: String, val author: String, val imported: Boolean,
-    val locator: String?, val progression: Double?, val updatedAt: Long?
+    val locator: String?, val progression: Double?, val updatedAt: Long?, val intro: String?, val edited: Boolean
 ) {
-    fun fileRecord() = LocalBook(owner, id, entryId, bookId, hash, filename, title, author, imported)
+    fun fileRecord() = LocalBook(owner, id, entryId, bookId, hash, filename, title, author, imported, intro, edited)
 }
 
 @Dao
@@ -90,7 +91,7 @@ internal interface ShelfDao {
     @Query("""
         SELECT LocalBook.*, ReadingPosition.locator, ReadingPosition.progression, ReadingPosition.updatedAt
         FROM LocalBook LEFT JOIN ReadingPosition USING (owner, id, hash)
-        WHERE LocalBook.owner = :owner ORDER BY ReadingPosition.updatedAt DESC, LocalBook.title
+        WHERE LocalBook.owner = :owner AND (LocalBook.entryId IS NULL OR EXISTS (SELECT 1 FROM ShelfBook b WHERE b.owner=:owner AND (b.entryId=LocalBook.entryId OR b.bookId=LocalBook.entryId))) ORDER BY ReadingPosition.updatedAt DESC, LocalBook.title
     """)
     fun files(owner: String): Flow<List<OfflineBook>>
 
@@ -118,6 +119,10 @@ internal interface ShelfDao {
     @Upsert
     suspend fun saveShelf(books: List<ShelfBook>)
 
+    @Query("""UPDATE LocalBook SET title=:title, author=:author, intro=:intro, edited=1
+              WHERE owner=:owner AND id=:id AND hash=:hash""")
+    suspend fun editBook(owner: String, id: String, hash: String, title: String, author: String, intro: String): Int
+
     @Upsert
     suspend fun saveFile(file: LocalBook)
 
@@ -126,9 +131,16 @@ internal interface ShelfDao {
 }
 
 @Database(entities = [ShelfBook::class, LocalBook::class, ReadingPosition::class, OnlineBook::class],
-    version = 2, exportSchema = false)
+    version = 3, exportSchema = false)
 internal abstract class ReaderDatabase : RoomDatabase() {
     abstract fun shelf(): ShelfDao
+}
+
+private val addLocalDetails = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE LocalBook ADD COLUMN intro TEXT")
+        db.execSQL("ALTER TABLE LocalBook ADD COLUMN edited INTEGER NOT NULL DEFAULT 0")
+    }
 }
 
 private val addOnlineHistory = object : Migration(1, 2) {
@@ -213,7 +225,7 @@ private fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
 internal class ReaderStore(context: Context) {
     val vault = AccountVault(context)
     private val database = Room.databaseBuilder(context, ReaderDatabase::class.java, "reader-library.db")
-        .addMigrations(addOnlineHistory).build()
+        .addMigrations(addOnlineHistory, addLocalDetails).build()
     val shelf = database.shelf()
     val epub = EpubFiles(context)
     private val files = File(context.noBackupFilesDir, "reader-epub")
@@ -300,31 +312,33 @@ internal class ReaderStore(context: Context) {
         }
     }
 
-    suspend fun import(account: Account, uri: Uri, filename: String): LocalBook =
-        install(account, filename) { pending ->
+    suspend fun import(account: Account, uri: Uri, filename: String, api:ReaderApi?=null): LocalBook =
+        install(account, filename, uploadTo=api) { pending ->
             epub.read(uri).use { copyEpub(it, pending) }
         }
 
     private suspend fun install(account: Account, filename: String, remoteBook: ShelfBook? = null,
                                 remoteId: String? = null, expectedHash: String? = null,
-                                transfer: suspend (File) -> String): LocalBook {
+                                uploadTo:ReaderApi?=null, transfer: suspend (File) -> String): LocalBook {
         val directory = folder(account.id)
         val pending = File.createTempFile("incoming-", ".epub", directory)
         try {
             val hash = transfer(pending)
             if (expectedHash != null && hash != expectedHash) throw IOException("EPUB 的 SHA-256 校验失败")
             val id = remoteId ?: "local-$hash"
-            shelf.file(account.id, id)?.let { if (it.hash == hash && valid(it)) return it }
+            val existing = shelf.file(account.id, id)?.takeIf { it.hash == hash }
+            if (existing != null && valid(existing) && (uploadTo==null || existing.entryId?.let { uploadTo.local?.get("book:"+it) }!=null)) return existing
             val publication = epub.open(pending)
             try {
                 coroutineContext.ensureActive()
                 val safeFilename = filename.substringAfterLast('/').substringAfterLast('\\')
                     .filterNot(Char::isISOControl).take(160).ifBlank { "book.epub" }
-                val record = LocalBook(account.id, id, remoteBook?.entryId, remoteBook?.bookId, hash,
+                var record = existing ?: LocalBook(account.id, id, remoteBook?.entryId, remoteBook?.bookId, hash,
                     safeFilename, publication.metadata.title?.take(200)?.takeIf(String::isNotBlank)
                         ?: remoteBook?.title ?: safeFilename.substringBeforeLast('.'),
                     publication.metadata.authors.joinToString("、") { it.name }.take(200)
-                        .ifBlank { remoteBook?.author.orEmpty() }, remoteBook == null)
+                        .ifBlank { remoteBook?.author.orEmpty() }, remoteBook == null,
+                    publication.metadata.description?.let { org.jsoup.Jsoup.parse(it).text().take(6000) })
                 val cover = File(directory, "$hash.jpg")
                 if (!cover.isFile) {
                     publication.cover()?.let { bitmap ->
@@ -336,6 +350,11 @@ internal class ReaderStore(context: Context) {
                             draft.delete()
                         }
                     }
+                }
+                if(uploadTo!=null){
+                    val saved=uploadTo.importEpub(record,pending)
+                    record=record.copy(entryId=saved.getString("entryId"),bookId=saved.getString("bookId"),
+                        id=saved.getString("uploadId"),imported=false)
                 }
                 val final = path(record)
                 if (!pending.renameTo(final) && !valid(record)) throw IOException("无法保存 EPUB")

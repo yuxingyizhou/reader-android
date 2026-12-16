@@ -106,7 +106,7 @@ internal fun ReaderHome(books: List<HomeBook>, api: ReaderApi, store: ReaderStor
     val activity by produceState<Map<String, Int>?>(api.lastActivity, api, refreshId) {
         cached = api.lastActivity != null
         val network = context.getSystemService(ConnectivityManager::class.java)
-        if (network.activeNetwork != null) {
+        if (api.local?.owner!=DEVICE && network.activeNetwork != null) {
             value = try {
                 withContext(Dispatchers.IO) { loadActivity() }.also { api.lastActivity = it; cached = false }
             } catch (cancelled: CancellationException) {

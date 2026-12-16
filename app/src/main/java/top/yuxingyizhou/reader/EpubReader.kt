@@ -91,7 +91,7 @@ private data class ReadingStyle(val paper: Paper, val size: Float, val spacing: 
     )
 }
 
-private enum class Tool { CONTENTS, PROGRESS, STYLE }
+private enum class Tool { CONTENTS, PROGRESS, MARKS, STYLE }
 
 @Composable
 internal fun EpubReader(host: MainActivity, model: ReaderViewModel, user: SignedIn,
@@ -106,6 +106,7 @@ internal fun EpubReader(host: MainActivity, model: ReaderViewModel, user: Signed
     var headerSize by remember { mutableStateOf(0) }
     var footerSize by remember { mutableStateOf(0) }
     var frame by remember { mutableStateOf<CurlFrame?>(null) }
+    var holding by remember { mutableStateOf(false) }
     var turning by remember { mutableStateOf(false) }
     val animation = remember { Animatable(1f) }
     val record = selection.book
@@ -123,7 +124,7 @@ internal fun EpubReader(host: MainActivity, model: ReaderViewModel, user: Signed
     val foreground = Color(style.paper.foreground)
     BackHandler(onBack = close)
 
-    fun turn(forward: Boolean) {
+    fun turn(forward: Boolean, gesture: PageDrag? = null) {
         val reader = navigator ?: return
         val view = gestureHost ?: return
         if (turning) return
@@ -142,17 +143,26 @@ internal fun EpubReader(host: MainActivity, model: ReaderViewModel, user: Signed
         turning = true
         scope.launch {
             try {
-                val previous = withTimeoutOrNull(350) {
-                    captureReadingPage(host.window, view, if (chrome) headerSize else 0, if (chrome) footerSize else 0)
-                }
-                if (previous == null) {
-                    move(false)
-                } else {
+                val previous = captureReadingPage(view, if (chrome) headerSize else 0, if (chrome) footerSize else 0)
+                holding = gesture != null
+                if (previous != null) {
                     animation.snapTo(0f)
-                    frame = CurlFrame(previous, turnsLeft)
-                    if (move(false)) animation.animateTo(1f, tween(430, easing = FastOutSlowInEasing))
+                    val preview = if (gesture!=null && web!=null) runCatching {
+                        previewColumn(view,web,turnsLeft,if (chrome) headerSize else 0,if (chrome) footerSize else 0,previous)
+                    }.getOrNull() else null
+                    frame = CurlFrame(previous, turnsLeft, gesture, preview)
+                }
+                val commit = gesture?.release?.await() ?: true
+                val start = gesture?.progress ?: 0f
+                animation.snapTo(start)
+                val moved = commit && move(false)
+                if (moved) holding = false
+                if (previous != null) {
+                    val duration = if (moved) (430 * (1 - start)).toInt().coerceAtLeast(200) else 280
+                    animation.animateTo(if (moved) 1f else 0f, tween(duration, easing = FastOutSlowInEasing))
                 }
             } finally {
+                holding = false
                 frame = null
                 turning = false
             }
@@ -200,9 +210,55 @@ internal fun EpubReader(host: MainActivity, model: ReaderViewModel, user: Signed
                 val position = model.store.shelf.position(record.owner, record.id, record.hash)
                 val cloud = selection.resume?.takeIf { it.hash == record.hash && it.updatedAt > (position?.updatedAt ?: 0L) }
                 val localLocation = position?.locator?.let { runCatching { Locator.fromJSON(JSONObject(it)) }.getOrNull() }
-                val initialLocation = cloud?.let { pub.locateProgression(it.progress) } ?: localLocation
+                val shared=record.bookId?.let { id -> withContext(Dispatchers.IO) {
+                    user.api.local?.get("epub:"+digest(id+":"+record.hash))
+                } }
+                val synced=shared?.takeIf { it.optLong("updatedAt")>(position?.updatedAt?:0L) &&
+                    it.optDouble("progress") in 0.0..1.0 }
+                val initialLocation = if(synced!=null && synced.optLong("updatedAt")>=(cloud?.updatedAt?:0L))
+                    pub.locateProgression(synced.getDouble("progress")) ?: localLocation
+                else cloud?.let { pub.locateProgression(it.progress) } ?: localLocation
+                var jump: kotlinx.coroutines.Job? = null
+                val links = object : EpubNavigatorFragment.Listener {
+                    override fun onExternalLinkActivated(url: org.readium.r2.shared.util.AbsoluteUrl) {
+                        if (url.toString().startsWith("https://") || url.toString().startsWith("http://")) {
+                            viewOriginal(host, url.toString())
+                        }
+                    }
+
+                    override fun shouldFollowInternalLink(link: Link,
+                        context: org.readium.r2.navigator.HyperlinkNavigator.LinkContext?): Boolean {
+                        jump?.cancel()
+                        val target = pub.url(link).toString()
+                        if ('#' !in target) return true
+                        val reader = navigator ?: return true
+                        val id = android.net.Uri.decode(target.substringAfter('#'))
+                        val path = android.net.Uri.parse(target).lastPathSegment
+                        val current = gestureHost?.let(::findBookWebView)
+                        if (current != null && target.substringBefore('#') == reader.currentLocator.value.href.toString()) {
+                            current.evaluateJavascript(anchorAlignment(id), null)
+                            return false
+                        }
+                        jump = scope.launch {
+                            kotlinx.coroutines.yield()
+                            if (navigator !== reader) return@launch
+                            if (!reader.go(link, false)) {
+                                android.widget.Toast.makeText(host, "无法定位注释", android.widget.Toast.LENGTH_SHORT).show()
+                                return@launch
+                            }
+                            for (wait in listOf(100L, 220L, 360L)) {
+                                kotlinx.coroutines.delay(wait)
+                                if (navigator !== reader || turning) break
+                                val web = gestureHost?.let(::findBookWebView) ?: continue
+                                if (android.net.Uri.parse(web.url.orEmpty()).lastPathSegment != path) continue
+                                web.evaluateJavascript(anchorAlignment(id), null)
+                            }
+                        }
+                        return false
+                    }
+                }
                 val factory = EpubNavigatorFactory(pub).createFragmentFactory(initialLocation,
-                    initialPreferences = style.preferences())
+                    initialPreferences = style.preferences(), listener = links)
                 fragment = factory.instantiate(host.classLoader, EpubNavigatorFragment::class.java.name) as EpubNavigatorFragment
                 while (host.findViewById<View>(containerId) == null || manager.isStateSaved) withFrameNanos { }
                 manager.beginTransaction().add(containerId, fragment, fragmentTag).commitNow()
@@ -230,7 +286,7 @@ internal fun EpubReader(host: MainActivity, model: ReaderViewModel, user: Signed
             throw failure
         } catch (failure: ApiFailure) {
             model.rejectSession(user.api, failure)
-            error = if (failure.status == 404) "这份 EPUB 已从云端移除" else "暂时无法打开云端 EPUB"
+            error = if (failure.status == 404) "未找到云端 EPUB" else "暂时无法打开云端 EPUB"
         } catch (failure: Exception) {
             error = failure.message?.takeIf { it.any { char -> char in '一'..'龯' } }
                 ?: if (selection.remote == null) "无法打开 EPUB" else "无法连接云端 EPUB，请检查网络"
@@ -244,9 +300,20 @@ internal fun EpubReader(host: MainActivity, model: ReaderViewModel, user: Signed
             val pub = publication ?: return@collect
             if (!model.usable(record) || pub.readingOrder.none { pub.url(it) == next.href }) return@collect
             locator = next
+            gestureHost?.let(::findBookWebView)?.evaluateJavascript(installNoteLinks, null)
             val serialized = next.toJSON().toString()
             model.store.shelf.savePosition(ReadingPosition(record.owner, record.id, record.hash, serialized,
                 next.locations.totalProgression, System.currentTimeMillis()))
+            val id=record.bookId ?: return@collect
+            val fraction=next.locations.totalProgression ?: return@collect
+            withContext(Dispatchers.IO){
+                user.api.local?.save("epub:"+digest(id+":"+record.hash),JSONObject()
+                    .put("bookId",id).put("hash",record.hash).put("progress",fraction)
+                    .put("index",pub.readingOrder.indexOfFirst { pub.url(it)==next.href })
+                    .put("fraction",next.locations.progression ?: 0.0)
+                    .put("sectionHref",next.href.toString()).put("sectionLabel",next.title.orEmpty())
+                    .put("updatedAt",System.currentTimeMillis()))
+            }
         }
     }
 
@@ -265,15 +332,15 @@ internal fun EpubReader(host: MainActivity, model: ReaderViewModel, user: Signed
                 }
             }, update = { view ->
                 view.curlEnabled = curl && navigator != null && ValueAnimator.areAnimatorsEnabled()
-                view.swipe = { left ->
-                    turn(left != (navigator?.settings?.value?.readingProgression == ReadingProgression.RTL))
+                view.begin = { drag ->
+                    turn(drag.left != (navigator?.settings?.value?.readingProgression == ReadingProgression.RTL), drag)
                 }
             }, modifier = Modifier.fillMaxSize())
             val density = LocalDensity.current
             frame?.let {
                 val top = with(density) { if (chrome) headerSize.toDp() else 0.dp }
                 val bottom = with(density) { if (chrome) footerSize.toDp() else 0.dp }
-                PaperTurn(it, animation.value, background, Modifier.fillMaxSize().padding(top = top, bottom = bottom))
+                PaperTurn(it, if (holding && it.gesture?.release?.isCompleted == false) it.gesture.progress else animation.value, background, holding, Modifier.fillMaxSize().padding(top = top, bottom = bottom))
             }
             if (error != null) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(22.dp)) {
@@ -317,6 +384,7 @@ internal fun EpubReader(host: MainActivity, model: ReaderViewModel, user: Signed
                             Text(when (choice) {
                                 Tool.CONTENTS -> "目录"
                                 Tool.PROGRESS -> "进度"
+                                Tool.MARKS -> "书签笔记"
                                 Tool.STYLE -> "排版"
                             }, color = foreground)
                         }
@@ -327,6 +395,20 @@ internal fun EpubReader(host: MainActivity, model: ReaderViewModel, user: Signed
     }
 
     when (tool) {
+        Tool.MARKS -> {
+            val pub=publication
+            val here=locator
+            if(pub!=null && here!=null) ReadingMarks(checkNotNull(user.api.local),record,
+                here.href.toString(),pub.readingOrder.indexOfFirst { pub.url(it)==here.href },
+                here.locations.progression ?: 0.0,here.title.orEmpty(),here.text.highlight.orEmpty(),
+                { tool=null }) { href,fraction ->
+                    val link=pub.readingOrder.firstOrNull { pub.url(it).toString()==href || it.href.toString()==href }
+                    if(link==null) false else {
+                        val target=pub.locatorFromLink(link)
+                        target!=null && navigator?.go(target.copy(locations=target.locations.copy(progression=fraction)),true)==true
+                    }
+                }
+        }
         Tool.CONTENTS -> {
             val pub = publication
             if (pub != null) {
@@ -372,3 +454,38 @@ internal fun EpubReader(host: MainActivity, model: ReaderViewModel, user: Signed
 
 private fun contents(links: List<Link>, depth: Int = 0): List<Pair<Link, Int>> =
     if (depth > 12) emptyList() else links.flatMap { listOf(it to depth) + contents(it.children, depth + 1) }
+
+
+// Use the first line box so a multi-column note doesn't resolve to its bounding-box centre.
+private val alignNote = """
+    (id => {
+      const anchor = document.getElementById(id) || document.getElementsByName(id)[0];
+      const width = window.innerWidth;
+      if (!anchor || !width || !anchor.getClientRects().length) return false;
+      const x = anchor.getClientRects()[0].left + window.scrollX;
+      const target = Math.floor((x + 0.5) / width) * width;
+      if (Math.abs(window.scrollX - target) > 1)
+        window.scrollTo({left: target, top: 0, behavior: 'instant'});
+      return true;
+    })
+""".trimIndent()
+
+private fun anchorAlignment(id: String) = "$alignNote(${JSONObject.quote(id)})"
+
+// WebView may handle same-document fragment links before the navigator sees them.
+private val installNoteLinks = """
+    (() => {
+      if (window.__readerNotes) return;
+      window.__readerNotes = true;
+      window.addEventListener('click', e => {
+        const link = e.target.closest && e.target.closest('a[href]');
+        if (!link) return;
+        const url = new URL(link.getAttribute('href'), document.baseURI);
+        if (!url.hash || url.href.split('#')[0] !== location.href.split('#')[0]) return;
+        if ($alignNote(decodeURIComponent(url.hash.substring(1)))) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+        }
+      }, true);
+    })()
+""".trimIndent()

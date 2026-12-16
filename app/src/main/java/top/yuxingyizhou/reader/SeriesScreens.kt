@@ -69,6 +69,7 @@ internal fun SeriesBrowse(state: SeriesState, audioState: SeriesAudioState, cont
                           open: (String, String?, SeriesKind?) -> Unit) {
     Column(Modifier.fillMaxSize()) {
         SeriesHeading(state.detail?.title ?: "专栏", if (state.inDirectory) ({ controller.home() }) else null) {
+            if (!state.inDirectory) controller.api.local?.let { OpenListSetup(it,controller) }
             if (!state.inDirectory) TextButton({ controller.home(force = true) }, enabled = !state.loading) { Text("刷新") }
         }
         if (!state.inDirectory) state.indexMessage?.let {
@@ -116,7 +117,7 @@ private fun SeriesCatalog(state: SeriesState, open: (String, String?, SeriesKind
             }
         }
         if (state.items.isEmpty()) {
-            item { Text("还没有专栏，可在网页端导入。", Modifier.padding(vertical = 16.dp)) }
+            item { Text("还没有专栏，点击 OpenList 添加专栏目录。", Modifier.padding(vertical = 16.dp)) }
         } else {
             item { Text("全部专栏", Modifier.padding(bottom = 8.dp), style = MaterialTheme.typography.titleMedium) }
             items(state.items, key = { it.id }) { item ->

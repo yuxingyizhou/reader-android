@@ -28,7 +28,7 @@ internal class SeriesController(context: Context, val owner: String, reader: Rea
                                 private val scope: CoroutineScope, private val reject: (ApiFailure) -> Unit) {
     val api = SeriesApi(context, owner, reader)
     private val preferences = context.getSharedPreferences("series-progress", Context.MODE_PRIVATE)
-    private val ownerKey = "$owner:"
+    private val ownerKey = if (api.local==null) "$owner:" else "device:$owner:"
     private val mutable = MutableStateFlow(SeriesState())
     val state = mutable.asStateFlow()
     private var loadJob: Job? = null

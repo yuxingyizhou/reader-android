@@ -75,7 +75,45 @@ class OfflineReadingTest {
             ActivityScenario.launch(MainActivity::class.java).use {
                 tap("打开书架")
                 tap("Reader 离线验收")
+                tap("编辑本机资料")
+                device.wait(Until.findObject(By.clazz("android.widget.EditText")), 5000).setText("本机离线验收")
+                tap("保存")
+                await { store.shelf.file(alice.id, book.id)?.title == "本机离线验收" }
                 tap("阅读")
+                fun verifyPage(atStart: Boolean) {
+                    android.os.SystemClock.sleep(850)
+                    val result = java.util.concurrent.CompletableFuture<Boolean>()
+                    it.onActivity { host ->
+                        val web = checkNotNull(findBookWebView(host.window.decorView))
+                        web.evaluateJavascript("Math.abs(scrollX - Math.round(scrollX / innerWidth) * innerWidth) < 2 && (Math.abs(scrollX) < 2) === " + atStart) { aligned ->
+                            result.complete(aligned == "true")
+                        }
+                    }
+                    assertTrue("Anchor jump should align with the full page", result.get(5, java.util.concurrent.TimeUnit.SECONDS))
+                }
+                if (InstrumentationRegistry.getArguments().getString("readerVisual")=="1") {
+                    assertTrue(device.wait(Until.hasObject(By.text("查看脚注")), 6000))
+                    val down=android.os.SystemClock.uptimeMillis()
+                    fun touch(action: Int,x: Float,y: Float) {
+                        val event=android.view.MotionEvent.obtain(down,android.os.SystemClock.uptimeMillis(),action,
+                            device.displayWidth*x,device.displayHeight*y,0)
+                        instrumentation.sendPointerSync(event)
+                        event.recycle()
+                    }
+                    touch(0,.96f,.75f)
+                    touch(2,.84f,.73f)
+                    touch(2,.32f,.64f)
+                    image("reader-corner.png")
+                    touch(2,.92f,.75f)
+                    touch(1,.92f,.75f)
+                    verifyPage(true)
+                }
+                tap("查看脚注")
+                assertTrue(device.wait(Until.hasObject(By.text("返回正文")), 6000))
+                verifyPage(false)
+                tap("返回正文")
+                verifyPage(true)
+                assertTrue(device.wait(Until.hasObject(By.text("查看脚注")), 6000))
                 tap("目录")
                 tap("第二章")
                 await { location(store, alice) == "two.xhtml" }
@@ -84,6 +122,7 @@ class OfflineReadingTest {
                 await { location(store, alice) == "two.xhtml" }
                 tap("排版")
                 tap("暖白")
+                device.findObjects(By.text("+")).first().click()
                 assertTrue(device.hasObject(By.text("仿真翻页")))
                 tap("完成")
                 tap("收起")
@@ -93,6 +132,9 @@ class OfflineReadingTest {
                 assertTrue(device.wait(Until.hasObject(By.text("目录")), 10_000))
                 assertFalse(device.hasObject(By.text("仅本机")))
                 val middle = device.displayHeight / 2
+                device.swipe(device.displayWidth * 4 / 5, middle, device.displayWidth * 7 / 10, middle, 20)
+                android.os.SystemClock.sleep(900)
+                assertEquals("two.xhtml", location(store, alice))
                 device.swipe(device.displayWidth * 4 / 5, middle, device.displayWidth / 5, middle, 10)
                 await { location(store, alice) == "three.xhtml" }
             }
@@ -117,7 +159,7 @@ class OfflineReadingTest {
                 val search = device.wait(Until.findObject(By.clazz("android.widget.EditText")), 15_000)
                 assertNotNull(search)
                 search.setText("离线验收")
-                assertTrue(device.wait(Until.hasObject(By.text("Reader 离线验收")), 10_000))
+                assertTrue(device.wait(Until.hasObject(By.text("本机离线验收")), 10_000))
                 assertFalse(device.hasObject(By.text("Reader 书架样书")))
                 device.pressBack()
                 tap("首页")
@@ -133,13 +175,13 @@ class OfflineReadingTest {
                 image("reader-settings.png")
                 tap("退出登录")
                 assertTrue(device.wait(Until.hasObject(By.text("登录 Reader 书架")), 15_000))
-                assertFalse(device.hasObject(By.text("Reader 离线验收")))
+                assertFalse(device.hasObject(By.text("本机离线验收")))
             }
             assertEquals(null, store.vault.read(site))
             store.vault.save(bob, listOf(cookie), site)
             ActivityScenario.launch(MainActivity::class.java).use {
                 assertTrue(device.wait(Until.hasObject(By.text("从书架开始阅读")), 15_000))
-                assertFalse(device.hasObject(By.text("Reader 离线验收")))
+                assertFalse(device.hasObject(By.text("本机离线验收")))
             }
         } finally {
             settings.edit().clear().commit()
@@ -328,7 +370,7 @@ class OfflineReadingTest {
     }
 }
 
-private fun fixture(file: File, bookTitle: String = "Reader 离线验收") {
+internal fun fixture(file: File, bookTitle: String = "Reader 离线验收") {
     ZipOutputStream(file.outputStream()).use { zip ->
         fun add(path: String, text: String, stored: Boolean = false) {
             val bytes = text.encodeToByteArray()
@@ -373,9 +415,11 @@ private fun fixture(file: File, bookTitle: String = "Reader 离线验收") {
           </html>
         """.trimIndent())
         for ((path, title) in listOf("one" to "第一章", "two" to "第二章", "three" to "第三章")) {
+            val notes = if (path == "one") """<p><a id="ref" href="#note">查看脚注</a></p>
+                ${"<p>这是一段将注释放到下一页的正文，用于验证分页定位。</p>".repeat(24)}<p><a id="note" href="#ref">返回正文</a></p>""" else ""
             add("$path.xhtml",
                 """<html xmlns="http://www.w3.org/1999/xhtml" lang="zh-CN"><head><title>$title</title></head>
-                    <body><h1>$title</h1><p>一册用来检查断网后仍然可以打开的中文样书。</p></body></html>""")
+                    <body><h1>$title</h1><p>一册用来检查断网后仍然可以打开的中文样书。</p>$notes</body></html>""")
         }
     }
 }

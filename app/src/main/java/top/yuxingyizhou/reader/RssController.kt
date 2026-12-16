@@ -78,6 +78,8 @@ internal class RssController(
     private val reject: (ApiFailure) -> Unit
 ) {
     private val api = RssApi(readerApi)
+    val local get() = api.local
+    fun reload() = loadFirst(false)
     private val mutable = MutableStateFlow(RssState())
     val state = mutable.asStateFlow()
     private var started = false
@@ -99,7 +101,7 @@ internal class RssController(
         loadFirst(false)
     }
 
-    fun refresh() = loadFirst(true)
+    fun refresh() { local?.syncAccount(); loadFirst(true) }
 
     fun reloadFavorites() {
         update { it.copy(filter = RssFilter.STARRED) }
@@ -119,7 +121,15 @@ internal class RssController(
                 failed = emptySet(), sourceId = it.sourceId?.takeIf(existing::contains))
         }
         if (current.filter == RssFilter.STARRED) loadSaved(1)
-        else loadFeeds(current.activeSources(), front = true, refresh = refresh)
+        else {
+            loadFeeds(current.activeSources(), front = true, refresh = refresh)
+            val db = local
+            if (!refresh && db!=null) {
+                val active=current.activeSources()
+                val due=withContext(requests) { active.filter(db::due) }
+                if (due.isNotEmpty()) loadFeeds(due,front=true,refresh=true)
+            }
+        }
     }
 
     fun filter(filter: RssFilter) {

@@ -128,14 +128,16 @@ internal data class RemoteReadingProgress(val bookId: String, val hash: String, 
 
 internal class ReaderApi(initial: List<Cookie> = emptyList(), transport: OkHttpClient.Builder = OkHttpClient.Builder(),
                          val server: Server? = null) {
+    var local: LocalLibrary? = null
     val origin = server?.origin ?: ORIGIN
     private val home = origin.toHttpUrl()
     private val cookies = AccountCookies(initial, home)
     @Volatile private var checkedAt = 0L
     @Volatile private var closed = false
-    fun close() { closed = true; client.dispatcher.cancelAll() }
+    fun close() { local?.shutdown(); closed = true; client.dispatcher.cancelAll() }
 
     @Synchronized private fun checkServer(writing: Boolean) {
+        if (local?.owner == DEVICE) throw IOException("本机模式")
         if (closed) throw IOException("已退出登录")
         val endpoint = server ?: return
         if (writing || checkedAt == 0L || System.nanoTime() - checkedAt > 30_000_000_000L) {
@@ -144,7 +146,7 @@ internal class ReaderApi(initial: List<Cookie> = emptyList(), transport: OkHttpC
         }
     }
     private val client = transport.cookieJar(cookies).addInterceptor { chain ->
-            checkServer(chain.request().method == "PUT" && chain.request().url.encodedPath.endsWith("/progress"))
+            checkServer(chain.request().method in listOf("PUT","POST") && chain.request().url.encodedPath.endsWith("/progress"))
             chain.proceed(chain.request())
         }
         .followRedirects(false).followSslRedirects(false)
@@ -258,6 +260,15 @@ internal class ReaderApi(initial: List<Cookie> = emptyList(), transport: OkHttpC
             })
         }
 
+    fun importEpub(local:LocalBook,file:File):JSONObject {
+        val info=JSONObject().put("filename",local.filename).put("hash",local.hash)
+            .put("title",local.title.take(120)).put("author",local.author.ifBlank{"未知作者"}.take(100))
+        val metadata=android.util.Base64.encodeToString(info.toString().encodeToByteArray(),android.util.Base64.NO_WRAP)
+        val request=request("/api/local/epub",emptyMap()).header("Origin",origin).header("X-Reader-Book",metadata)
+            .post(file.asRequestBody("application/epub+zip".toMediaType())).build()
+        return execute(request,180).use { JSONObject(checkNotNull(it.body).string()) }
+    }
+
     fun privateBook(local: LocalBook): Pair<String, String> {
         val data = rpc("prepare_private_epub", JSONObject().put("p_metadata",
             JSONObject().put("title", local.title).put("author", local.author.ifBlank { "未知作者" }))
@@ -272,18 +283,9 @@ internal class ReaderApi(initial: List<Cookie> = emptyList(), transport: OkHttpC
             .put("sha256", local.hash).put("reuse", true), query) as JSONObject
         if (reserved.optBoolean("existing")) return
         val id = reserved.getString("id")
-        try {
-            execute(request("/api/reader/uploads/$id/body", query).header("Origin", origin)
-                .put(file.asRequestBody("application/epub+zip".toMediaType())).build(),
-                180).close()
-        } catch (error: IOException) {
-            try {
-                json("/api/reader/uploads/$id/delete", JSONObject().put("confirmation", local.filename))
-            } catch (_: IOException) {
-                // The reservation expires on the server.
-            }
-            throw error
-        }
+        // The reservation expires server-side. A lost response can mean the upload succeeded.
+        execute(request("/api/reader/uploads/$id/body", query).header("Origin", origin)
+            .put(file.asRequestBody("application/epub+zip".toMediaType())).build(),180).close()
     }
 
     fun privateCover(path: String): ByteArray? {
