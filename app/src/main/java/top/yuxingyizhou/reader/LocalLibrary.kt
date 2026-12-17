@@ -21,6 +21,18 @@ internal class LocalLibrary(val context: Context, val owner: String, private val
     val conflicts = MutableStateFlow(0)
     val changes = MutableStateFlow(0)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    init {
+        if (reader != null) scope.launch {
+            while (isActive) {
+                if (System.currentTimeMillis() - prefs.getLong("rssMaintenance",0) >= 86400000L) {
+                    runCatching { maintainCache() }.onSuccess {
+                        prefs.edit().putLong("rssMaintenance",System.currentTimeMillis()).apply()
+                    }
+                }
+                delay(86400000L)
+            }
+        }
+    }
     private var syncJob: Job? = null
     private val syncing = kotlinx.coroutines.sync.Mutex()
     override fun onCreate(db: SQLiteDatabase) {
@@ -28,14 +40,18 @@ internal class LocalLibrary(val context: Context, val owner: String, private val
     }
     override fun onUpgrade(db: SQLiteDatabase, old: Int, new: Int) = Unit
     fun raw(key: String): JSONObject? = readableDatabase.rawQuery("SELECT v FROM records WHERE k=?", arrayOf(key))
-        .use { if (it.moveToFirst()) JSONObject(it.getString(0)) else null }
+        .use {
+            if (!it.moveToFirst()) return@use null
+            val row = JSONObject(it.getString(0))
+            if (key.startsWith("entry:") || key.startsWith("star:")) unpackArticle(row) else row
+        }
     fun get(key:String):JSONObject? = raw(key)?.takeUnless { it.optBoolean("deleted") }
     fun list(prefix: String): List<JSONObject> = readableDatabase.rawQuery(
         "SELECT v FROM records WHERE k LIKE ? ORDER BY rowid DESC", arrayOf("$prefix%")).use {
         buildList { while (it.moveToNext()) add(JSONObject(it.getString(0))) }.filterNot { it.optBoolean("deleted") }
     }
     fun put(key: String, value: JSONObject) {
-        writableDatabase.execSQL("INSERT OR REPLACE INTO records(k,v) VALUES(?,?)", arrayOf(key, value.toString()))
+        writableDatabase.execSQL("INSERT OR REPLACE INTO records(k,v) VALUES(?,?)", arrayOf(key, packArticle(key,value)))
     }
     fun remove(key: String) { writableDatabase.delete("records", "k=?", arrayOf(key)) }
     fun atomic(block: () -> Unit) {
@@ -53,7 +69,7 @@ internal class LocalLibrary(val context: Context, val owner: String, private val
             if ((key.startsWith("source:") || key.startsWith("catalog:")) && raw(key)==null)
                 put("_new:"+key, JSONObject())
             writableDatabase.execSQL("INSERT OR IGNORE INTO records(k,v) VALUES(?,?)", arrayOf(key, "{}"))
-            writableDatabase.execSQL("UPDATE records SET dirty=1,v=? WHERE k=?", arrayOf(value.toString(), key))
+            writableDatabase.execSQL("UPDATE records SET dirty=1,v=? WHERE k=?", arrayOf(packArticle(key,value), key))
         }
         schedule()
     }

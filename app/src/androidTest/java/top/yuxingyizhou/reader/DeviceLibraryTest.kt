@@ -37,6 +37,89 @@ class DeviceLibraryTest {
             }
         } finally { prefs.edit().remove("device").commit() }
     }
+    @Test fun compressedHistoryAndSafeEviction() {
+        val db=LocalLibrary(ctx,owner)
+        val text="<p>夜读 · 文章与标点 😀</p>".repeat(3000)
+        val article=JSONObject().put("title","测试").put("content",JSONObject().put("format","html").put("value",text))
+        fun key(i:Int)="entry:feed:$i"
+        val sql=db.writableDatabase
+        for(i in 1..6) {
+            val row=JSONObject(packArticle(key(i),article)).put("_cachedAt",1)
+            sql.execSQL("INSERT INTO records(k,v,rev,dirty,remote) VALUES (?,?,?,?,?)",
+                arrayOf(key(i),row.toString(),i,if(i==2)1 else 0,if(i==3)"{}" else null))
+        }
+        db.put("rss:"+digest("feed:4"),JSONObject().put("starred",true))
+        db.put("star:feed:4",JSONObject().put("article",article))
+        db.save("rss:"+digest("feed:5"),JSONObject().put("starred",false))
+        sql.execSQL("UPDATE records SET v=? WHERE k=?",arrayOf(article.toString(),key(6)))
+        assertEquals(1,db.maintainCache())
+        assertNull(db.get(key(1)))
+        for(i in 2..6)assertEquals(text,db.get(key(i))!!.getJSONObject("content").getString("value"))
+        assertEquals(1,db.maintainCache(true))
+        assertEquals(4,db.cacheStats().total)
+        assertEquals(2,db.cacheStats().pending)
+        assertEquals(text,db.get("star:feed:4")!!.getJSONObject("article").getJSONObject("content").getString("value"))
+        db.shutdown()
+        db.close()
+    }
+
+    @Test fun syncFullBodyAfterConflictAndRestore() {
+        val db=LocalLibrary(ctx,owner)
+        val url="https://feed.example.org/rss"
+        val id=digest(url)
+        val source="source:$id"
+        val key="entry:$id:"+digest("item")
+        val full="中文正文".repeat(5000)
+        val article=JSONObject().put("title","测试").put("url",url).put("content",JSONObject().put("value",full))
+        db.put(source,JSONObject().put("id",id).put("title","测试").put("url",url))
+        db.save(key,article)
+        var rev=1
+        val api=ReaderApi(transport=transport { req ->
+            val input=JSONObject(Buffer().apply { req.body!!.writeTo(this) }.readUtf8())
+            if(input.has("directory")) return@transport JSONObject().put("members",JSONArray().put(JSONObject().put("key",source))).toString()
+            val updates=input.getJSONArray("updates")
+            val results=JSONArray()
+            val changes=JSONArray()
+            val entry=JSONObject().put("key",key)
+            if(updates.length()>0){
+                val edit=updates.getJSONObject(0)
+                assertFalse(edit.toString().contains("_gzip"))
+                assertEquals(full,edit.getJSONObject("value").getJSONObject("content").getString("value"))
+                val accepted=edit.getInt("rev")==rev
+                if(accepted)rev++
+                results.put(entry.put("rev",rev).put("accepted",accepted).put("value",if(accepted)article else JSONObject().put("title","摘要")))
+            } else if(input.getLong("cursor")==0L)changes.put(entry.put("rev",rev).put("value",article))
+            JSONObject().put("results",results).put("changes",changes).put("blocked",JSONArray()).put("more",false)
+                .put("cursor",rev).put("archive",0).put("subscriptions","test").toString()
+        })
+        assertEquals(0,db.syncLibrary(api))
+        assertEquals(2,rev)
+        assertEquals(1,db.maintainCache(true))
+        db.put("_restoreArticles",JSONObject().put("id","restore"))
+        db.syncLibrary(api)
+        assertEquals(full,db.get(key)!!.getJSONObject("content").getString("value"))
+        db.shutdown()
+        db.close()
+    }
+
+    @Test fun sampleStorage() {
+        val file=java.io.File(ctx.cacheDir,"rss-size.xml")
+        if(!file.exists())return
+        val db=LocalLibrary(ctx,owner)
+        val items=db.rss.parse(file.readText(),"https://simonwillison.net/atom/everything/").articles
+        var raw=0
+        var packed=0
+        items.forEach {
+            val row=it.json()
+            raw+=row.toString().toByteArray().size
+            val stored=packArticle("entry:test",row)
+            packed+=stored.toByteArray().size
+            assertEquals(it,decodeArticle(unpackArticle(JSONObject(stored))))
+        }
+        android.util.Log.i("ReaderRssSize","articles=${items.size} raw=$raw packed=$packed")
+        db.shutdown()
+        db.close()
+    }
     @Test fun feedsAndStarsSurviveRestart() {
         if (InstrumentationRegistry.getArguments().getString("samples")=="1") {
             val tmp=LocalLibrary(ctx,owner+"samples")

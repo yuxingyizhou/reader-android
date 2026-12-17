@@ -17,7 +17,7 @@ import java.io.IOException
 
 internal enum class RssFilter(val label: String) { ALL("全部"), UNREAD("未读"), STARRED("收藏") }
 
-internal data class RssSlice(val entries: List<RssEntry>, val next: RssCursor?, val stale: Boolean)
+internal data class RssSlice(val entries: List<RssEntry>, val next: RssCursor?, val stale: Boolean, val supplemented: Boolean = false)
 internal data class RssOpml(val text: String, val filename: String, val keepGroups: Boolean,
                             val preview: RssOpmlPreview? = null)
 
@@ -205,7 +205,7 @@ internal class RssController(
                 val snapshot = marks.clock
                 val slice = withContext(requests) {
                     val page = api.feed(checkNotNull(source.url), cursor, refresh)
-                    RssSlice(api.entries(source, page), page.next?.takeIf { it != cursor }, page.stale)
+                    RssSlice(api.entries(source, page), page.next?.takeIf { it != cursor }, page.stale, page.supplemented)
                 }
                 update { before ->
                     val entries = if (front) slice.entries else

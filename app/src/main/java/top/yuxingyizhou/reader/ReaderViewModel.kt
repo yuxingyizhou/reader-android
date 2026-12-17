@@ -305,6 +305,9 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         if (user.api.local==null) user.api.local = LocalLibrary(getApplication(), user.account.id,
             user.api.takeUnless { user.account.id==DEVICE })
         user.api.local?.let(::scheduleFeeds)
+        if(user.account.id==DEVICE) user.api.local?.let { db ->
+            viewModelScope.launch(Dispatchers.IO) { runCatching { db.maintainCache() } }
+        }
         user.api.local?.schedule(true)
         active.value = user
         series(user).retrySync()

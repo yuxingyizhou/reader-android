@@ -155,6 +155,8 @@ internal fun RssList(controller: RssController, state: RssState, list: LazyListS
             }
             if (!state.loading && state.filter != RssFilter.STARRED) {
                 val failures = state.activeSources().count { it.id in state.failed || state.slices[it.id]?.stale == true }
+                val recovered = state.activeSources().count { state.slices[it.id]?.supplemented == true }
+                if (recovered > 0) item { Text("$recovered 个订阅源包含服务器补全的文章") }
                 if (failures > 0) item {
                     TextButton(onClick = controller::retrySources) { Text(if (failures == state.activeSources().size) "全部订阅源更新失败 · 重试" else "$failures 个订阅源更新失败 · 重试") }
                 }

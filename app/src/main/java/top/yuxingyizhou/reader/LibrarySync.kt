@@ -7,6 +7,8 @@ import org.json.JSONObject
 internal fun LocalLibrary.syncLibrary(api:ReaderApi):Int {
     val sql=writableDatabase
     var state=raw("_library")
+    val restore=raw("_restoreArticles")?.optString("id")
+    if(restore!=null) state?.put("cursor",0)
     val known=JSONObject()
     sql.rawQuery("SELECT k,rev,dirty FROM records WHERE k LIKE 'source:%' OR k LIKE 'catalog:%'",null).use {
         while(it.moveToNext()) known.put(it.getString(0),if(it.getInt(2)==0)it.getLong(1) else -1L)
@@ -43,9 +45,10 @@ internal fun LocalLibrary.syncLibrary(api:ReaderApi):Int {
         }
     }
     if(refreshed)changes.value++
+    val retried=mutableSetOf<String>()
     val keys=sql.rawQuery("""SELECT k FROM records WHERE dirty=1 AND remote IS NULL
         ORDER BY CASE WHEN k LIKE 'source:%' OR k LIKE 'catalog:%' THEN 0 WHEN k LIKE 'entry:%' THEN 1 ELSE 2 END,rowid""",null)
-        .use { buildList { while(it.moveToNext()) add(it.getString(0)) } }
+        .use { buildList { while(it.moveToNext()) add(it.getString(0)) } }.toMutableList()
     val activeMedia by lazy {
         buildSet<String> {
             for(catalog in list("catalog:")) for(row in catalog.getJSONArray("files").objects())
@@ -67,12 +70,13 @@ internal fun LocalLibrary.syncLibrary(api:ReaderApi):Int {
             val row=sql.rawQuery("SELECT rev,v FROM records WHERE k=? AND dirty=1 AND remote IS NULL",arrayOf(key))
                 .use { if(it.moveToFirst()) it.getLong(0) to it.getString(1) else null }
             if(row==null){i++;continue}
-            val bytes=row.second.toByteArray().size
+            val value=JSONObject(row.second)
+            if(key.startsWith("entry:")) unpackArticle(value)
+            val bytes=value.toString().toByteArray().size
             if(bytes>1500000){blocked++;i++;continue}
             if(size+bytes>1550000)break
             i++
             size+=bytes
-            val value=JSONObject(row.second)
             val entry=if(key.startsWith("rss:"))value.stringOrNull("entry") else null
             if(key.startsWith("entry:") && get("source:"+key.split(':')[1])==null ||
                 entry!=null && get("source:"+entry.split(':').getOrNull(1))==null)continue
@@ -89,7 +93,7 @@ internal fun LocalLibrary.syncLibrary(api:ReaderApi):Int {
                 val key=item.getString("key")
                 val rev=item.getLong("rev")
                 val value=item.getJSONObject("value")
-                val v=value.toString()
+                val v=packArticle(key,value)
                 val old=sql.rawQuery("SELECT rev,v,dirty FROM records WHERE k=?",arrayOf(key)).use {
                     if(it.moveToFirst()) Triple(it.getLong(0),it.getString(1),it.getInt(2)==1) else null
                 }
@@ -100,13 +104,25 @@ internal fun LocalLibrary.syncLibrary(api:ReaderApi):Int {
                     if(old?.third==true)put("_held:"+key,JSONObject(old.second))
                     sql.execSQL("INSERT OR REPLACE INTO records(k,v,rev) VALUES(?,?,?)",arrayOf(key,v,rev))
                     changed=true
+                }else if(key.startsWith("entry:")){
+                    val current=old?.let { unpackArticle(JSONObject(it.second)) }
+                    val edited=old?.third==true && sent[key]!=old.second
+                    val keep=current!=null && betterBody(current,value)
+                    val retry=edited || keep
+                    val merged=if(edited && current!=null) current else value
+                    if(keep) merged.put("content",current!!.getJSONObject("content"))
+                    else if(edited && value.has("content")) merged.put("content",value.getJSONObject("content"))
+                    if(current?.has("expandedFrom")==true && !betterBody(value,current))
+                        merged.put("expandedFrom",current.getString("expandedFrom"))
+                    val stored=packArticle(key,merged)
+                    if(old==null) sql.execSQL("INSERT INTO records(k,v,rev) VALUES(?,?,?)",arrayOf(key,stored,rev))
+                    else sql.execSQL("UPDATE records SET v=?,rev=?,dirty=? WHERE k=?",
+                        arrayOf(stored,rev,if(retry)1 else 0,key))
+                    if(retry && retried.add(key)) keys.add(key)
+                    else if(retry) blocked++
+                    changed=true
                 }else if(item.optBoolean("accepted")){
                     sql.execSQL("UPDATE records SET rev=?,dirty=CASE WHEN v=? THEN 0 ELSE 1 END WHERE k=?",arrayOf(rev,sent.getValue(key),key))
-                }else if(key.startsWith("entry:") && old!=null){
-                    val existing=JSONObject(old.second)
-                    val keep=existing.optJSONObject("content")?.optString("value").orEmpty().length >=
-                        value.optJSONObject("content")?.optString("value").orEmpty().length
-                    sql.execSQL("UPDATE records SET rev=?,dirty=0,v=? WHERE k=?",arrayOf(rev,if(keep)old.second else v,key))
                 }else if(old?.third==true && old.second!=v){
                     sql.execSQL("UPDATE records SET rev=?,remote=? WHERE k=?",arrayOf(rev,v,key))
                 }else{
@@ -123,6 +139,7 @@ internal fun LocalLibrary.syncLibrary(api:ReaderApi):Int {
         }
         if(changed)changes.value++
     }while(reply.getBoolean("more") || i<keys.size)
+    if(restore!=null && raw("_restoreArticles")?.optString("id")==restore) remove("_restoreArticles")
     conflicts.value=sql.rawQuery("SELECT count(*) FROM records WHERE remote IS NOT NULL",null).use { it.moveToFirst();it.getInt(0) }
     if(api.local===this)downloads.forEach(::refreshSource)
     return blocked

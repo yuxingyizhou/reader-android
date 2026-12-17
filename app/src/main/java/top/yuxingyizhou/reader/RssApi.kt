@@ -32,7 +32,7 @@ internal data class RssEntry(val sourceId: String, val sourceTitle: String, val 
 }
 
 internal data class RssPage(val title: String, val url: String, val description: String,
-                            val articles: List<RssArticle>, val next: RssCursor?, val stale: Boolean)
+                            val articles: List<RssArticle>, val next: RssCursor?, val stale: Boolean, val supplemented: Boolean = false)
 internal data class RssOpmlPreview(val valid: Int, val skipped: Int, val invalid: Int, val groups: Int, val examples: List<String>)
 internal data class RssImportResult(val added: Int, val skipped: Int, val invalid: Int)
 internal const val OPML_LIMIT = 1024 * 1024

@@ -163,6 +163,7 @@ internal fun LocalSettings(db: LocalLibrary) {
             Text("Wi-Fi 后台更新订阅",Modifier.weight(1f))
             Switch(auto,{auto=it;db.prefs.edit().putBoolean("auto",it).apply();scheduleFeeds(db)})
         }
+        RssStorageSettings(db,sync)
         if (db.owner!=DEVICE) {
             Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
                 Text("同步书库、专栏、订阅和阅读记录",Modifier.weight(1f))
@@ -181,4 +182,60 @@ internal fun LocalSettings(db: LocalLibrary) {
             }
         }
     }
+}
+
+@OptIn(coil.annotation.ExperimentalCoilApi::class)
+@Composable
+private fun RssStorageSettings(db: LocalLibrary, sync: Boolean) {
+    var open by remember(db) { mutableStateOf(false) }
+    TextButton({open=true}) { Text("存储与缓存") }
+    if (!open) return
+    val scope=rememberCoroutineScope()
+    val changes by db.changes.collectAsState()
+    var revision by remember { mutableIntStateOf(0) }
+    var busy by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf("") }
+    val stats by produceState<Pair<CacheStats,Long>?>(null,db,revision,changes) {
+        value=withContext(Dispatchers.IO) { db.cacheStats() to (RssImages.loader(db.context).diskCache?.size ?: 0L) }
+    }
+    fun size(bytes:Long)="%.2f MiB".format(bytes/1048576.0)
+    fun clean(images:Boolean) {
+        busy=true
+        scope.launch {
+            try {
+                message=withContext(Dispatchers.IO) {
+                    if(images) {
+                        RssImages.loader(db.context).diskCache?.clear()
+                        "已清理图片磁盘缓存"
+                    } else "已清理 ${db.maintainCache(true)} 篇，云端保留"
+                }
+                revision++
+            } catch(e:Exception) { message="清理未完成，请重试" }
+            finally { busy=false }
+        }
+    }
+    AlertDialog(onDismissRequest={open=false}, title={Text("存储与缓存")},
+        confirmButton={TextButton({open=false}) { Text("完成") }},
+        text={Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)) {
+            stats?.let { (data,images) ->
+                Text("文章 ${data.total} 篇 · 收藏 ${data.stars} 篇")
+                Text("文章与收藏数据 ${size(data.bytes)}")
+                if(db.owner!=DEVICE) {
+                    Text("待同步或冲突 ${data.pending} 篇")
+                    Text("普通文章本机保留 90 天。收藏和未同步文章保留。")
+                    TextButton({clean(false)},enabled=!busy) { Text("清理已同步的非收藏文章") }
+                    TextButton({
+                        scope.launch {
+                            withContext(Dispatchers.IO) { db.put("_restoreArticles",org.json.JSONObject().put("id",java.util.UUID.randomUUID().toString())) }
+                            db.schedule(true)
+                        }
+                    }, enabled=sync && !busy) { Text("重新同步云端历史") }
+                    val status by db.status.collectAsState()
+                    Text(status)
+                }
+                Text("全应用图片缓存 ${size(images)} / 128 MiB")
+                TextButton({clean(true)},enabled=!busy) { Text("清理图片缓存") }
+            } ?: Text("正在统计…")
+            Text(message)
+        }})
 }

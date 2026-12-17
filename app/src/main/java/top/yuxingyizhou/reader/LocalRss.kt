@@ -114,11 +114,13 @@ internal class LocalRss(private val db: LocalLibrary, transport: OkHttpClient.Bu
                         val key="entry:$id:" + article.id
                         val old=db.get(key)
                         if (old?.stringOrNull("expandedFrom")!=digest(article.body?.value.orEmpty()+article.url))
-                            if (old==null || decodeArticle(old)!=article) db.save(key,article.json())
+                            if (old==null || decodeArticle(old)!=article) {
+                                val next=article.json()
+                                if (old!=null && betterBody(old,next)) next.put("content",old.getJSONObject("content"))
+                                if (old==null || decodeArticle(old)!=decodeArticle(next)) db.save(key,next)
+                            }
                     }
                     db.put("feed:$id",JSONObject().put("time",System.currentTimeMillis()).put("title",page.title))
-                    db.writableDatabase.execSQL("""DELETE FROM records WHERE rowid IN
-                        (SELECT rowid FROM records WHERE k LIKE ? AND dirty=0 ORDER BY rowid DESC LIMIT -1 OFFSET 400)""",arrayOf("entry:$id:%"))
                 }
             } catch (e: Exception) {
                 if (cached==null) throw e
@@ -126,12 +128,19 @@ internal class LocalRss(private val db: LocalLibrary, transport: OkHttpClient.Bu
             }
         }
         val start = cursor?.sequence?.toInt() ?: 0
+        var supplemented=false
         val articles = db.readableDatabase.rawQuery("SELECT v FROM records WHERE k LIKE ? ORDER BY rowid DESC LIMIT 41 OFFSET ?",
             arrayOf("entry:$id:%",start.toString())).use { rows ->
-            buildList { while (rows.moveToNext()) add(decodeArticle(JSONObject(rows.getString(0))).copy(body=null)) }
+            buildList {
+                while (rows.moveToNext()) {
+                    val row=JSONObject(rows.getString(0))
+                    if (size<40 && row.has("fromDevice") && !row.optBoolean("fromDevice")) supplemented=true
+                    add(decodeArticle(row).copy(body=null))
+                }
+            }
         }
         return RssPage(db.get("feed:$id")?.optString("title") ?: url,url,"",articles.take(40),
-            if (articles.size>40) RssCursor(Long.MIN_VALUE,(start+40).toLong()) else null,stale)
+            if (articles.size>40) RssCursor(Long.MIN_VALUE,(start+40).toLong()) else null,stale,supplemented)
     }
 
     fun detail(ref: RssEntry): RssEntry {
