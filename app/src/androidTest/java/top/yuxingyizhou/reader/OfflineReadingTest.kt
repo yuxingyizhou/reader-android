@@ -172,8 +172,22 @@ class OfflineReadingTest {
                 val settings = device.wait(Until.findObject(By.desc("阅读设置")), 15_000)
                 assertNotNull(settings)
                 settings.click()
-                assertTrue(device.wait(Until.hasObject(By.text("图书排版")), 15_000))
+                assertTrue(device.wait(Until.hasObject(By.text("退出登录")), 15_000))
+                // Local sync and cache controls can push reading preferences below the fold.
+                fun revealSetting(label: String, down: Boolean) {
+                    val x = device.displayWidth / 2
+                    val top = device.displayHeight / 4
+                    val bottom = device.displayHeight * 3 / 4
+                    for (attempt in 1..6) {
+                        if (device.wait(Until.hasObject(By.text(label)), 1000)) return
+                        if (down) device.swipe(x, bottom, x, top, 35)
+                        else device.swipe(x, top, x, bottom, 35)
+                    }
+                    assertTrue(label, device.wait(Until.hasObject(By.text(label)), 3000))
+                }
+                revealSetting("图书排版", true)
                 image("reader-settings.png")
+                revealSetting("退出登录", false)
                 tap("退出登录")
                 assertTrue(device.wait(Until.hasObject(By.text("登录 Reader 书架")), 15_000))
                 assertFalse(device.hasObject(By.text("本机离线验收")))
