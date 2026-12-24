@@ -63,6 +63,32 @@ class DeviceLibraryTest {
         db.close()
     }
 
+    @Test fun cleanedArticleStaysHiddenOnLocalRefresh() {
+        val db=LocalLibrary(ctx,owner)
+        val url="https://news.example.org/feed"
+        val id=digest(url)
+        val source="source:$id"
+        db.put(source,JSONObject().put("id",id).put("title","Feed").put("url",url))
+        val rss=LocalRss(db,transport {
+            "<rss><channel><title>Feed</title><item><title>Old</title><guid>11</guid></item></channel></rss>"
+        })
+        val key="entry:$id:"+rss.feed(url,true,null).articles.single().id
+        db.writableDatabase.execSQL("UPDATE records SET dirty=0,rev=1 WHERE k=?", arrayOf(key))
+        val api=ReaderApi(transport=transport { req ->
+            val input=JSONObject(Buffer().apply { req.body!!.writeTo(this) }.readUtf8())
+            if(input.has("directory")) return@transport JSONObject().put("members",JSONArray().put(JSONObject().put("key",source))).toString()
+            assertTrue(input.getBoolean("rssCleanup"))
+            val change=JSONObject().put("key",key).put("rev",2).put("value",JSONObject().put("deleted",true))
+            JSONObject().put("results",JSONArray()).put("changes",JSONArray().put(change)).put("blocked",JSONArray())
+                .put("more",false).put("cursor",2).put("archive",0).put("subscriptions","test").toString()
+        })
+        db.syncLibrary(api)
+        assertNull(db.get(key))
+        assertTrue(rss.feed(url,true,null).articles.isEmpty())
+        db.shutdown()
+        db.close()
+    }
+
     @Test fun syncFullBodyAfterConflictAndRestore() {
         val db=LocalLibrary(ctx,owner)
         val url="https://feed.example.org/rss"

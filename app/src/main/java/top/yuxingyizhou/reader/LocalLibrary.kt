@@ -147,8 +147,13 @@ internal class LocalLibrary(val context: Context, val owner: String, private val
     }
     fun resolve(local: Boolean) {
         scope.launch {
-            writableDatabase.execSQL("UPDATE records SET remote=NULL," +
-                (if (local) "dirty=1" else "v=remote,dirty=0") + " WHERE remote IS NOT NULL")
+            atomic {
+                // An RSS deletion is a marker, never a decodable article.
+                if (!local) writableDatabase.execSQL("""DELETE FROM records WHERE k LIKE 'entry:%'
+                    AND remote IS NOT NULL AND EXISTS (SELECT 1 FROM records t WHERE t.k='_removed:'||records.k)""")
+                writableDatabase.execSQL("UPDATE records SET remote=NULL," +
+                    (if (local) "dirty=1" else "v=remote,dirty=0") + " WHERE remote IS NOT NULL")
+            }
             conflicts.value = 0
             changes.value++
             schedule(true)

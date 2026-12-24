@@ -8,7 +8,7 @@ internal fun LocalLibrary.syncLibrary(api:ReaderApi):Int {
     val sql=writableDatabase
     var state=raw("_library")
     val restore=raw("_restoreArticles")?.optString("id")
-    if(restore!=null) state?.put("cursor",0)
+    if(restore!=null || state?.optBoolean("rssCleanup")!=true) state?.put("cursor",0)
     val known=JSONObject()
     sql.rawQuery("SELECT k,rev,dirty FROM records WHERE k LIKE 'source:%' OR k LIKE 'catalog:%'",null).use {
         while(it.moveToNext()) known.put(it.getString(0),if(it.getInt(2)==0)it.getLong(1) else -1L)
@@ -84,7 +84,7 @@ internal fun LocalLibrary.syncLibrary(api:ReaderApi):Int {
             sent[key]=row.second
             updates.put(item)
         }
-        val reply=api.json("/api/local/library",JSONObject().put("updates",updates).put("accountFirst",true)
+        val reply=api.json("/api/local/library",JSONObject().put("updates",updates).put("accountFirst",true).put("rssCleanup",true)
             .put("subscriptions",state?.optString("subscriptions")).put("cursor",state?.optLong("cursor")?:0L).put("archive",state?.optLong("archive")?:0L)) as JSONObject
         blocked+=reply.getJSONArray("blocked").length()
         var changed=false
@@ -98,6 +98,21 @@ internal fun LocalLibrary.syncLibrary(api:ReaderApi):Int {
                     if(it.moveToFirst()) Triple(it.getLong(0),it.getString(1),it.getInt(2)==1) else null
                 }
                 if(old!=null && old.first>=rev)continue
+                if(key.startsWith("entry:") && value.optBoolean("deleted")){
+                    val suffix=key.removePrefix("entry:")
+                    val mark="rss:"+digest(suffix)
+                    val pending=sql.rawQuery("SELECT 1 FROM records WHERE k IN (?,?) AND (dirty=1 OR remote IS NOT NULL)",
+                        arrayOf(key,mark)).use { it.moveToFirst() }
+                    put("_removed:"+key,JSONObject().put("rev",rev))
+                    if(pending || get(mark)?.optBoolean("starred")==true){
+                        sql.execSQL("UPDATE records SET remote=?,rev=? WHERE k=?",arrayOf(value.toString(),rev,key))
+                    }else{
+                        remove(key)
+                        remove("star:"+suffix)
+                    }
+                    changed=true
+                    continue
+                }
                 val directory=key.startsWith("source:") || key.startsWith("catalog:")
                 if(directory)remove("_new:"+key)
                 if(value.optBoolean("deleted") || (directory && !item.optBoolean("accepted") && old?.third==true)){
@@ -134,7 +149,7 @@ internal fun LocalLibrary.syncLibrary(api:ReaderApi):Int {
                     changed=true
                 }
             }
-            state=JSONObject().put("subscriptions",reply.getString("subscriptions")).put("cursor",reply.getLong("cursor")).put("archive",reply.getLong("archive"))
+            state=JSONObject().put("rssCleanup",true).put("subscriptions",reply.getString("subscriptions")).put("cursor",reply.getLong("cursor")).put("archive",reply.getLong("archive"))
             put("_library",checkNotNull(state))
         }
         if(changed)changes.value++

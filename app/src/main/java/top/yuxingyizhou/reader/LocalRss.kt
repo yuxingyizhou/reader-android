@@ -112,6 +112,7 @@ internal class LocalRss(private val db: LocalLibrary, transport: OkHttpClient.Bu
                 db.atomic {
                     page.articles.asReversed().forEach { article ->
                         val key="entry:$id:" + article.id
+                        if(db.raw("_removed:"+key)!=null) return@forEach
                         val old=db.get(key)
                         if (old?.stringOrNull("expandedFrom")!=digest(article.body?.value.orEmpty()+article.url))
                             if (old==null || decodeArticle(old)!=article) {
