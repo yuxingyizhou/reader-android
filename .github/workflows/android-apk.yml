@@ -52,7 +52,17 @@ jobs:
           test -e /dev/kvm
           sudo chmod a+rw /dev/kvm
           sdkmanager 'emulator' 'system-images;android-35;google_apis;x86_64'
+          export ANDROID_USER_HOME="$RUNNER_TEMP/reader-android-home"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
           echo no | avdmanager create avd --force --name reader-smoke --package 'system-images;android-35;google_apis;x86_64'
+          # Recent command-line tools can put the AVD registry in the emulator home.
+          if [ ! -f "$ANDROID_AVD_HOME/reader-smoke.ini" ]; then
+            registry=$(find "$HOME" "$RUNNER_TEMP" -name reader-smoke.ini -print -quit)
+            test -n "$registry"
+            export ANDROID_AVD_HOME="$(dirname "$registry")"
+          fi
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx reader-smoke
           adb start-server
           export ANDROID_SERIAL=emulator-5554
           "$ANDROID_HOME/emulator/emulator" -avd reader-smoke -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader > /tmp/reader-emulator.log 2>&1 &
