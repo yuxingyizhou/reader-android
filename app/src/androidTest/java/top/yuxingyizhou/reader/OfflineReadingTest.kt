@@ -165,8 +165,13 @@ class OfflineReadingTest {
                 device.pressBack()
                 tap("首页")
                 val tabs = listOf("首页", "书架", "专栏", "订阅", "搜索")
+                // Home also contains a 书架 shortcut. Measure only the bottom navigation row.
+                assertTrue(device.wait(Until.hasObject(By.desc("阅读设置")), 15_000))
+                device.waitForIdle()
+                val rowY = device.findObjects(By.text("首页")).maxOf { it.visibleBounds.centerY() }
                 val positions = tabs.map { label ->
-                    device.wait(Until.findObject(By.text(label)), 15_000).visibleBounds.centerX()
+                    device.findObjects(By.text(label)).single { it.visibleBounds.contains(it.visibleBounds.centerX(), rowY) }
+                        .visibleBounds.centerX()
                 }
                 assertEquals(positions.sorted().distinct(), positions)
                 val settings = device.wait(Until.findObject(By.desc("阅读设置")), 15_000)

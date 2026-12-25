@@ -1,6 +1,8 @@
 package top.yuxingyizhou.reader
 
 import android.content.Context
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -70,106 +72,126 @@ internal fun Bookshelf(section: ShelfSection, changeSection: (ShelfSection) -> U
                        busy: Boolean, store: ReaderStore, api: ReaderApi,
                        search: () -> Unit, refresh: () -> Unit, importBook: () -> Unit, open: (DisplayBook) -> Unit) {
     val palette = MaterialTheme.colorScheme
-    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
-        Row(Modifier.fillMaxWidth().padding(top = 15.dp, bottom = 7.dp), verticalAlignment = Alignment.CenterVertically) {
-            PageTitle("我的书架", Modifier.weight(1f))
-            IconButton(search) { Icon(Icons.Default.Search, "搜索图书") }
-            if (section == ShelfSection.BOOKS) {
-                IconButton(importBook, enabled = !busy) { Icon(Icons.Default.Add, "导入 EPUB") }
+    val booksTab = section == ShelfSection.BOOKS
+    val scale = LocalDensity.current.fontScale
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val tablet = booksTab && maxWidth >= 600.dp
+        val margin = when {
+            !booksTab -> 20.dp
+            !tablet -> 16.dp
+            maxWidth >= 1200.dp -> 40.dp
+            maxWidth >= 840.dp -> 32.dp
+            else -> 24.dp
+        }
+        val compactToolbar = tablet && maxWidth >= 580.dp * scale.coerceAtLeast(1f)
+        Column(Modifier.fillMaxWidth().padding(horizontal = margin)) {
+            Row(Modifier.fillMaxWidth().padding(top = if (booksTab) 4.dp else 15.dp, bottom = if (booksTab) 0.dp else 7.dp), verticalAlignment = Alignment.CenterVertically) {
+                PageTitle("我的书架", Modifier.weight(1f))
+                IconButton(search) { Icon(Icons.Default.Search, "搜索图书") }
+                if (section == ShelfSection.BOOKS) {
+                    IconButton(importBook, enabled = !busy) { Icon(Icons.Default.Add, "导入 EPUB") }
+                }
             }
-        }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(section == ShelfSection.BOOKS, { changeSection(ShelfSection.BOOKS) }, { Text("图书") })
-            FilterChip(section == ShelfSection.FAVORITES, { changeSection(ShelfSection.FAVORITES) }, { Text("RSS 收藏") })
-        }
+            if (!compactToolbar) ShelfTabs(section, changeSection)
 
-        if (section == ShelfSection.FAVORITES) {
-            LazyColumn(state = savedList, modifier = Modifier.weight(1f).fillMaxWidth()) {
-                if (saved.loading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-                saved.listError?.let { error ->
-                    item { TextButton(onClick = favorites::reloadFavorites) { Text("$error · 重试") } }
-                }
-                val entries = saved.entries()
-                if (entries.isEmpty() && !saved.loading && saved.listError == null) item {
-                    Text("还没有收藏的 RSS 文章", Modifier.padding(vertical = 24.dp), color = palette.onSurfaceVariant)
-                }
-                items(entries, key = RssEntry::key) { entry ->
-                    Column(Modifier.fillMaxWidth().clickable { favorites.open(entry) }.padding(vertical = 14.dp)) {
-                        Text(entry.article.title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
-                            maxLines = 3, overflow = TextOverflow.Ellipsis)
-                        Text(entry.sourceTitle, Modifier.padding(top = 5.dp), fontSize = 13.sp, color = palette.onSurfaceVariant)
+            if (section == ShelfSection.FAVORITES) {
+                LazyColumn(state = savedList, modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    if (saved.loading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+                    saved.listError?.let { error ->
+                        item { TextButton(onClick = favorites::reloadFavorites) { Text("$error · 重试") } }
                     }
-                    HorizontalDivider()
-                }
-                if (saved.savedMore) item {
-                    TextButton(onClick = favorites::more, enabled = !saved.loading) { Text("加载更多") }
-                }
-            }
-        } else {
-            val visible = remember(books, downloads, order) {
-                val candidates = if (downloads) books.filter { it.display.local.isNotEmpty() } else books
-                when (order) {
-                    BookOrder.ADDED -> candidates.sortedByDescending(HomeBook::addedAt)
-                    BookOrder.TITLE -> candidates.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.display.title })
-                    BookOrder.RECENT -> candidates.sortedByDescending { it.lastReadAt ?: 0L }
-                }
-            }
-            var sortMenu by remember { mutableStateOf(false) }
-            Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = { changeDownloads(!downloads) }, modifier = Modifier.weight(1f)) {
-                    Text(if (downloads) "离线下载 · ${visible.size} 本" else "离线下载")
-                }
-                Box {
-                    TextButton(onClick = { sortMenu = true }) { Text(order.label + " ▾") }
-                    DropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false }) {
-                        BookOrder.entries.forEach { choice ->
-                            DropdownMenuItem(text = { Text(choice.label) }, onClick = {
-                                changeOrder(choice)
-                                sortMenu = false
-                            })
+                    val entries = saved.entries()
+                    if (entries.isEmpty() && !saved.loading && saved.listError == null) item {
+                        Text("还没有收藏的 RSS 文章", Modifier.padding(vertical = 24.dp), color = palette.onSurfaceVariant)
+                    }
+                    items(entries, key = RssEntry::key) { entry ->
+                        Column(Modifier.fillMaxWidth().clickable { favorites.open(entry) }.padding(vertical = 14.dp)) {
+                            Text(entry.article.title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                                maxLines = 3, overflow = TextOverflow.Ellipsis)
+                            Text(entry.sourceTitle, Modifier.padding(top = 5.dp), fontSize = 13.sp, color = palette.onSurfaceVariant)
                         }
+                        HorizontalDivider()
+                    }
+                    if (saved.savedMore) item {
+                        TextButton(onClick = favorites::more, enabled = !saved.loading) { Text("加载更多") }
                     }
                 }
-                IconButton(refresh, enabled = !busy) { Icon(Icons.Default.Refresh, "刷新书架") }
-            }
-            if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-            LazyVerticalGrid(columns = GridCells.Adaptive(101.dp), state = grid,
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(15.dp), horizontalArrangement = Arrangement.spacedBy(13.dp)) {
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    Text(if (downloads) "本机图书" else "全部图书 · ${visible.size} 本", Modifier.padding(vertical = 6.dp),
-                        fontSize = 13.sp, color = palette.onSurfaceVariant)
+            } else {
+                val visible = remember(books, downloads, order) {
+                    val candidates = if (downloads) books.filter { it.display.local.isNotEmpty() } else books
+                    when (order) {
+                        BookOrder.ADDED -> candidates.sortedByDescending(HomeBook::addedAt)
+                        BookOrder.TITLE -> candidates.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.display.title })
+                        BookOrder.RECENT -> candidates.sortedByDescending { it.lastReadAt ?: 0L }
+                    }
                 }
-                if (visible.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
-                    Text(if (downloads) "还没有下载的 EPUB" else if (busy) "正在载入书架…" else "书架还是空的",
-                        color = palette.onSurfaceVariant)
-                }
-                items(visible, key = { it.display.key }) { item ->
-                    val book = item.display
-                    Column(Modifier.fillMaxWidth().clickable { open(book) }) {
-                        Box {
-                            ShelfCover(book, api, store, Modifier.fillMaxWidth())
-                            if (book.local.isNotEmpty()) {
-                                Surface(Modifier.align(Alignment.TopEnd).padding(6.dp), shape = CircleShape,
-                                    color = palette.primary) {
-                                    Text("EPUB", Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
-                                        color = palette.onPrimary, fontSize = 9.sp)
-                                }
-                            }
-                            item.progress?.let { progress ->
-                                LinearProgressIndicator(progress = { progress.toFloat().coerceIn(0f, 1f) },
-                                    modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth())
+                var sortMenu by remember { mutableStateOf(false) }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = if (compactToolbar) Arrangement.spacedBy(16.dp) else Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically) {
+                    if (compactToolbar) {
+                        ShelfTabs(section, changeSection)
+                        Box(Modifier.weight(1f))
+                    }
+                    TextButton(onClick = { changeDownloads(!downloads) }) {
+                        Text("离线下载", fontWeight = if (downloads) FontWeight.Bold else FontWeight.Normal)
+                    }
+                    Box {
+                        TextButton(onClick = { sortMenu = true }) { Text(order.label + " ▾") }
+                        DropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false }) {
+                            BookOrder.entries.forEach { choice ->
+                                DropdownMenuItem(text = { Text(choice.label) }, onClick = {
+                                    changeOrder(choice)
+                                    sortMenu = false
+                                })
                             }
                         }
-                        Text(book.title, Modifier.padding(top = 7.dp), fontWeight = FontWeight.SemiBold,
-                            maxLines = 2, lineHeight = 19.sp, overflow = TextOverflow.Ellipsis)
-                        if (book.author.isNotBlank()) Text(book.author, color = palette.onSurfaceVariant,
-                            maxLines = 1, fontSize = 12.sp, overflow = TextOverflow.Ellipsis)
                     }
+                    IconButton(refresh, enabled = !busy) { Icon(Icons.Default.Refresh, "刷新书架") }
                 }
-                item(span = { GridItemSpan(maxLineSpan) }) { Box(Modifier.padding(bottom = 12.dp)) }
+                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                Row(Modifier.padding(top = if (tablet) 6.dp else 0.dp, bottom = if (tablet) 14.dp else 10.dp)) {
+                    Text(if (downloads) "本机图书" else "全部图书", fontSize = 13.sp, color = palette.onSurfaceVariant)
+                    Text(" · ${visible.size} 本", fontSize = 13.sp, color = palette.onSurfaceVariant)
+                }
+                val available = this@BoxWithConstraints.maxWidth - margin * 2
+                val gap = if (tablet) 20.dp else 15.dp
+                val columns = when {
+                    available < 288.dp || (scale >= 1.35f && available < 400.dp) -> 2
+                    !tablet -> 3
+                    else -> ((available + gap) / (158.dp * scale.coerceIn(1f, 1.4f))).roundToInt().coerceIn(4, 12)
+                }
+                val slotHeight = ((available - gap * (columns - 1)) / columns) * 1.46f
+                LazyVerticalGrid(columns = GridCells.Fixed(columns), state = grid,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(if (tablet) 24.dp else 20.dp),
+                    horizontalArrangement = Arrangement.spacedBy(gap)) {
+                    if (visible.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
+                        Text(if (downloads) "还没有下载的 EPUB" else if (busy) "正在载入书架…" else "书架还是空的",
+                            color = palette.onSurfaceVariant)
+                    }
+                    items(visible, key = { it.display.key }) { item ->
+                        val book = item.display
+                        Column(Modifier.fillMaxWidth().clickable { open(book) }) {
+                            GridBookCover(item, api, store, slotHeight)
+                            Text(book.title, Modifier.padding(top = 6.dp), fontSize = if (tablet) 15.sp else 14.sp, lineHeight = if (tablet) 20.sp else 18.sp,
+                                fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(book.author, Modifier.padding(top = 2.dp), color = palette.onSurfaceVariant.copy(alpha=.84f),
+                                maxLines = 1, minLines = 1, fontSize = if (tablet) 13.sp else 12.sp, lineHeight = if (tablet) 18.sp else 16.sp,
+                                fontWeight = FontWeight.Normal, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    item(span = { GridItemSpan(maxLineSpan) }) { Box(Modifier.padding(bottom = 6.dp)) }
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun ShelfTabs(section: ShelfSection, changeSection: (ShelfSection) -> Unit) {
+    Row(Modifier, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilterChip(section == ShelfSection.BOOKS, { changeSection(ShelfSection.BOOKS) }, { Text("图书") })
+        FilterChip(section == ShelfSection.FAVORITES, { changeSection(ShelfSection.FAVORITES) }, { Text("RSS 收藏") })
     }
 }
 
