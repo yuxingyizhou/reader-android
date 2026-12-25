@@ -31,7 +31,7 @@ class ShelfGridTest {
                 host.setContent {
                     MaterialTheme {
                         Column(Modifier.systemBarsPadding().width(100.dp)) {
-                            GridCoverImage(cover.value,"占位",true,.5,146.dp)
+                            GridCoverImage(cover.value,"占位",true,.5,133.dp)
                             Text("位置检查")
                         }
                     }
@@ -39,10 +39,12 @@ class ShelfGridTest {
             }
             fun position() = requireNotNull(device.wait(Until.findObject(By.text("位置检查")),5000)).visibleBounds.top
             val before = position()
+            val badgeTop = device.findObject(By.text("EPUB")).visibleBounds.top
             assertTrue(device.hasObject(By.text("占位")))
             activity.onActivity { cover.value=image }
             assertTrue(device.wait(Until.gone(By.text("占位")),5000))
             assertEquals(before,position())
+            assertEquals(badgeTop, device.findObject(By.text("EPUB")).visibleBounds.top)
         }
     }
 

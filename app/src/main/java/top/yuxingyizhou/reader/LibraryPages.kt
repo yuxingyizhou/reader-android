@@ -160,7 +160,7 @@ internal fun Bookshelf(section: ShelfSection, changeSection: (ShelfSection) -> U
                     !tablet -> 3
                     else -> ((available + gap) / (158.dp * scale.coerceIn(1f, 1.4f))).roundToInt().coerceIn(4, 12)
                 }
-                val slotHeight = ((available - gap * (columns - 1)) / columns) * 1.46f
+                val slotHeight = ((available - gap * (columns - 1)) / columns) * 4f / 3f
                 LazyVerticalGrid(columns = GridCells.Fixed(columns), state = grid,
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(if (tablet) 24.dp else 20.dp),

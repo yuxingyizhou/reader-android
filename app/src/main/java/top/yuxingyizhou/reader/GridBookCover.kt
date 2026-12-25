@@ -1,6 +1,8 @@
 package top.yuxingyizhou.reader
 
 import android.net.Uri
+import androidx.core.graphics.drawable.toBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -51,43 +53,46 @@ internal fun GridBookCover(item: HomeBook, api: ReaderApi, store: ReaderStore, s
 internal fun GridCoverImage(image: Any?, title: String, offline: Boolean, progress: Double?, slotHeight: Dp) {
     val context = LocalContext.current
     val palette = MaterialTheme.colorScheme
-    // Only the transparent slot has a fixed height. Clip and decorate the fitted image itself.
-    BoxWithConstraints(Modifier.fillMaxWidth().height(slotHeight), contentAlignment = Alignment.BottomCenter) {
+    BoxWithConstraints(Modifier.fillMaxWidth().height(slotHeight).clip(RoundedCornerShape(10.dp))) {
         val width = constraints.maxWidth
         val height = constraints.maxHeight
         val request = remember(image, width, height) {
-            ImageRequest.Builder(context).data(image).size(width, height).scale(Scale.FIT).crossfade(false).build()
+            ImageRequest.Builder(context).data(image).size(width, height).allowHardware(false).scale(Scale.FIT).crossfade(false).build()
         }
         val painter = rememberAsyncImagePainter(request, contentScale = ContentScale.Fit)
         val drawable = (painter.state as? AsyncImagePainter.State.Success)?.result?.drawable
-        val ratio = drawable?.let { it.intrinsicWidth.toFloat() / it.intrinsicHeight }
-            ?.takeIf { it > 0 && it.isFinite() } ?: (1f / 1.46f)
-        val w = minOf(maxWidth, maxHeight * ratio)
-        val h = minOf(maxHeight, maxWidth / ratio)
-        Box(Modifier.size(w, h).clip(RoundedCornerShape(10.dp))) {
-            if (drawable != null) {
-                Image(painter, null, Modifier.matchParentSize(), contentScale = ContentScale.Fit)
-            } else {
-                Box(Modifier.fillMaxSize().background(palette.secondaryContainer.copy(alpha=.6f))
-                    .padding(horizontal=8.dp), contentAlignment=Alignment.Center) {
-                    Text(title, color=palette.onSurfaceVariant, textAlign=TextAlign.Center,
-                        fontSize=12.sp, lineHeight=17.sp, maxLines=3, overflow=TextOverflow.Ellipsis)
-                }
+        if (drawable != null) {
+            val ratio = drawable.intrinsicWidth.toFloat() / drawable.intrinsicHeight
+            // Limit centered cropping to 12% of either dimension.
+            val relative = ratio / (width.toFloat() / height)
+            val fit = relative < .88f || relative > 1f / .88f
+            if (fit) {
+                // Upscale a tiny sample for a soft backdrop, including on pre-Android 12 devices.
+                val backdrop = remember(drawable) { drawable.toBitmap(6, 8).asImageBitmap() }
+                Image(backdrop, null, Modifier.matchParentSize(), contentScale = ContentScale.Crop)
             }
-            if (offline && w >= 34.dp && h >= 22.dp) {
-                val fontScale = LocalDensity.current.fontScale
-                Text("EPUB", Modifier.align(Alignment.TopEnd).padding(4.dp)
-                    .background(Color.Black.copy(alpha=.57f), CircleShape)
-                    .padding(horizontal=5.dp,vertical=1.dp), color=Color.White,
-                    fontSize=(9f / fontScale.coerceAtLeast(1f)).sp,
-                    lineHeight=(12f / fontScale.coerceAtLeast(1f)).sp, maxLines=1)
+            Image(painter, null, Modifier.matchParentSize(),
+                contentScale = if (fit) ContentScale.Fit else ContentScale.Crop)
+        } else {
+            Box(Modifier.fillMaxSize().background(palette.secondaryContainer.copy(alpha=.6f))
+                .padding(horizontal=8.dp), contentAlignment=Alignment.Center) {
+                Text(title, color=palette.onSurfaceVariant, textAlign=TextAlign.Center,
+                    fontSize=12.sp, lineHeight=17.sp, maxLines=3, overflow=TextOverflow.Ellipsis)
             }
-            if (progress != null && progress > 0.0) {
-                Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(start=8.dp,end=8.dp, bottom=6.dp)
-                    .height(2.dp).clip(CircleShape).background(Color.White.copy(alpha=.75f))) {
-                    Box(Modifier.fillMaxHeight().fillMaxWidth(progress.toFloat().coerceAtMost(1f))
-                        .background(palette.primary))
-                }
+        }
+        if (offline && maxWidth >= 34.dp && maxHeight >= 22.dp) {
+            val fontScale = LocalDensity.current.fontScale
+            Text("EPUB", Modifier.align(Alignment.TopEnd).padding(4.dp)
+                .background(Color.Black.copy(alpha=.57f), CircleShape)
+                .padding(horizontal=5.dp,vertical=1.dp), color=Color.White,
+                fontSize=(9f / fontScale.coerceAtLeast(1f)).sp,
+                lineHeight=(12f / fontScale.coerceAtLeast(1f)).sp, maxLines=1)
+        }
+        if (progress != null && progress > 0.0) {
+            Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(start=8.dp,end=8.dp, bottom=6.dp)
+                .height(2.dp).clip(CircleShape).background(Color.White.copy(alpha=.75f))) {
+                Box(Modifier.fillMaxHeight().fillMaxWidth(progress.toFloat().coerceAtMost(1f))
+                    .background(palette.primary))
             }
         }
     }
