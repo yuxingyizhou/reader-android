@@ -17,7 +17,7 @@ internal data class TypographyOptions(val article: Boolean, val size: Float, val
     companion object {
         fun read(prefs: SharedPreferences, article: Boolean): TypographyOptions {
             val name = prefs.getString(if (article) "tone" else "paper", null)
-            val options = TypographyOptions(article, prefs.getFloat("size", if (article) 19f else 1.15f),
+            val options = TypographyOptions(article, prefs.getFloat("size", if (article) 19f else 1.25f),
                 prefs.getFloat("spacing", if (article) 1.6f else 1.65f),
                 name?.takeIf { it in setOf("WARM", "WHITE", "NIGHT") } ?: "WARM", prefs.getBoolean("curl", true))
             return options.copy(size = options.size.coerceIn(options.sizeRange), spacing = options.spacing.coerceIn(options.lines))

@@ -25,7 +25,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -114,6 +118,12 @@ private val tint = Color(0xFFDCE5DA)
 private val coverColors = listOf(0xFF586A61, 0xFF766C54, 0xFF586679, 0xFF79564F, 0xFF685D6D)
 
 internal class MainActivity : FragmentActivity() {
+    companion object {
+        init {
+            // Allow WebView to draw the next paginated column without navigating to it.
+            android.webkit.WebView.enableSlowWholeDocumentDraw()
+        }
+    }
     private val state by viewModels<ReaderViewModel>()
 
     var target by mutableStateOf<ReadingSelection?>(null)
@@ -189,12 +199,17 @@ private fun ReaderRoot(host: MainActivity, state: ReaderViewModel) {
         }
     }
 
-    Box(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
+    val owner = signedIn?.account?.id
+    val readingState = remember(owner) { mutableStateOf(host.target?.takeIf { it.book.owner == owner }) }
+    val safe = WindowInsets.safeDrawing
+    val insets = if (!restoring && readingState.value?.book?.filename?.bookExt == "epub")
+        safe.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom) else safe
+    Box(Modifier.fillMaxSize().windowInsetsPadding(insets).imePadding()) {
         val user = signedIn
         when {
             restoring -> CircularProgressIndicator(Modifier.align(Alignment.Center))
             user == null -> key(site) { SignIn(busy, state::signIn, site, state) }
-            else -> key(user.account.id) { Library(host, state, user, busy) }
+            else -> key(user.account.id) { Library(host, state, user, busy, readingState) }
         }
         SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(horizontal = 12.dp, vertical = 8.dp))
     }
@@ -258,7 +273,7 @@ private fun SignIn(busy: Boolean, submit: (String, String) -> Unit, site: Server
     }
 }
 
-internal data class DisplayBook(val remote: ShelfBook?, val local: List<OfflineBook>) {
+internal data class DisplayBook(val remote: ShelfBook?, val local: List<OfflineBook>, val cloudFilename:String?=null) {
     val key get() = remote?.entryId ?: local.first().entryId ?: local.first().id
     private val edited get() = local.firstOrNull { it.edited }
     val intro get() = edited?.intro ?: remote?.intro ?: local.firstOrNull()?.intro
@@ -271,15 +286,15 @@ private enum class LibraryTab(val label: String) {
 }
 
 @Composable
-private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, busy: Boolean) {
+private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, busy: Boolean, readingState: androidx.compose.runtime.MutableState<ReadingSelection?>) {
     val owner = user.account.id
     val remote by remember(owner) { model.store.shelf.shelf(owner) }.collectAsStateWithLifecycle(emptyList())
     val storedFiles by remember(owner) { model.store.shelf.files(owner) }.collectAsStateWithLifecycle(emptyList())
     val db=checkNotNull(user.api.local)
     val epoch by db.changes.collectAsStateWithLifecycle()
-    val details by produceState<Map<String,org.json.JSONObject>>(emptyMap(),owner,epoch,storedFiles) {
+    val details by produceState<Map<String,org.json.JSONObject>>(emptyMap(),owner,epoch,storedFiles,remote) {
         value=withContext(Dispatchers.IO) {
-            storedFiles.mapNotNull { it.entryId }.distinct().mapNotNull { id->db.get("book:"+id)?.let { id to it } }.toMap()
+            (storedFiles.mapNotNull { it.entryId }+remote.map { it.entryId }).distinct().mapNotNull { id->db.get("book:"+id)?.let { id to it } }.toMap()
         }
     }
     val offline=storedFiles.map { file ->
@@ -288,7 +303,7 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
             intro=d.stringOrNull("intro")?:file.intro,edited=true)
     }
     val online by remember(owner) { model.store.shelf.onlineHistory(owner) }.collectAsStateWithLifecycle(emptyList())
-    val books = remember(remote, offline, online) {
+    val books = remember(remote, offline, online, details) {
         val files = offline.groupBy(OfflineBook::entryId)
         val history = online.groupBy(OnlineHistory::entryId)
         val entryIds = remote.mapTo(mutableSetOf(), ShelfBook::entryId)
@@ -296,7 +311,7 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
         val combined = remote.map { shelf ->
             val versions = (files[shelf.entryId].orEmpty() + shelf.bookId?.let { files[it] }.orEmpty())
                 .distinctBy(OfflineBook::id).sortedByDescending(OfflineBook::updatedAt)
-            DisplayBook(shelf, versions)
+            DisplayBook(shelf, versions, details[shelf.entryId]?.stringOrNull("filename"))
         } + offline.filter { it.entryId !in entryIds && it.entryId !in booksById }
             .groupBy { it.entryId ?: it.id }.values.map { DisplayBook(null, it) }
         combined.map { display ->
@@ -342,7 +357,7 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
     var downloads by rememberSaveable { mutableStateOf(false) }
     var order by rememberSaveable { mutableStateOf(BookOrder.ADDED) }
     var selected by rememberSaveable { mutableStateOf(host.returnBook?.takeIf { host.target?.book?.owner == owner }) }
-    var reading by remember { mutableStateOf(host.target?.takeIf { it.book.owner == owner }) }
+    var reading by readingState
     var preparedVersion by remember(user.api, nextOnline?.cloud) { mutableStateOf<RemoteFile?>(null) }
     LaunchedEffect(nextOnline, tab, selected, reading) {
         if (nextOnline != null && reading == null && selected == null && tab == LibraryTab.HOME) {
@@ -415,15 +430,21 @@ private fun Library(host: MainActivity, model: ReaderViewModel, user: SignedIn, 
         if (tab == LibraryTab.BOOKS && section == ShelfSection.FAVORITES) favorites.reloadFavorites()
         if (tab == LibraryTab.RSS && rss.state.value.filter == RssFilter.STARRED) rss.reloadFavorites()
     }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) model.import(uri, fileName(host, uri, "book.epub"))
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if(uris.isNotEmpty()) model.prepareBooks(uris)
     }
-    val importBook = { picker.launch(arrayOf("application/epub+zip", "application/zip", "application/octet-stream")) }
+    val importBook = { picker.launch(arrayOf("*/*")) }
+    val pending by model.drafts.collectAsStateWithLifecycle()
+    if(pending.isNotEmpty() && pending.first().owner==owner){
+        ImportPreview(model,user,pending,busy)
+        return
+    }
     val openBook: (DisplayBook) -> Unit = { selected = it.key }
     val showBooks = { section = ShelfSection.BOOKS; downloads = false; tab = LibraryTab.BOOKS }
 
     reading?.let { active ->
-        EpubReader(host, model, user, active) { reading = null }
+        if(active.book.filename.bookExt!="epub") DocumentReader(model,user,active){reading=null}
+        else EpubReader(host, model, user, active) { reading = null }
         return
     }
     val selectedBook = selected?.let { id ->
@@ -557,7 +578,7 @@ private fun BookDetail(book: DisplayBook, api: ReaderApi, model: ReaderViewModel
         var tags by rememberSaveable(file.hash) { mutableStateOf("") }
         var ready by remember(file.hash) { mutableStateOf(file.entryId==null) }
         LaunchedEffect(file.hash){
-            val data=withContext(Dispatchers.IO){ api.local?.get("book:"+file.entryId) }
+            val data=withContext(Dispatchers.IO){ api.local?.get(if(file.entryId==null)"draftInfo:"+file.hash else "book:"+file.entryId) }
             category=data?.stringOrNull("category").orEmpty()
             val list=data?.optJSONArray("tags")
             tags=if(list==null) "" else (0 until list.length()).joinToString("，"){list.getString(it)}
@@ -570,7 +591,7 @@ private fun BookDetail(book: DisplayBook, api: ReaderApi, model: ReaderViewModel
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(title, { title = it.take(if(file.entryId==null)200 else 120) }, label = { Text("书名") }, singleLine = true)
                     OutlinedTextField(author, { author = it.take(if(file.entryId==null)200 else 100) }, label = { Text("作者") }, singleLine = true)
-                    if(file.entryId!=null && ready){
+                    if(ready){
                         OutlinedTextField(category,{category=it.take(60)},label={Text("分类")},singleLine=true)
                         OutlinedTextField(tags,{tags=it.take(300)},label={Text("标签，用逗号分隔")},singleLine=true)
                     }
@@ -637,10 +658,10 @@ private fun BookDetail(book: DisplayBook, api: ReaderApi, model: ReaderViewModel
             }
             if (remote?.bookId != null) {
                 TextButton(onClick = { model.versions(remote) { versions = it } }, enabled = !busy) {
-                    Text(if (versions == null) "查找云端 EPUB" else "重新查找")
+                    Text(if (versions == null) "查找云端图书" else "重新查找")
                 }
                 versions?.let { list ->
-                    if (list.isEmpty() && book.local.isEmpty()) Text("这本书暂无云端 EPUB", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (list.isEmpty() && book.local.isEmpty()) Text("这本书暂无云端图书", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     list.filterNot { cloud -> valid == null || valid?.contains(cloud.hash) == true }.forEach { file ->
                         Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
                             Text(file.filename, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -652,7 +673,7 @@ private fun BookDetail(book: DisplayBook, api: ReaderApi, model: ReaderViewModel
                     }
                 }
             } else if (book.local.isEmpty()) {
-                Text("这本书暂无可下载的 EPUB", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("这本书暂无可下载的图书", color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             transfer?.let { value ->
                 LinearProgressIndicator(progress = { value }, modifier = Modifier.padding(vertical = 12.dp).fillMaxWidth())

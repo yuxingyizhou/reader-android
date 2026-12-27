@@ -46,11 +46,11 @@ internal fun GridBookCover(item: HomeBook, api: ReaderApi, store: ReaderStore, s
             file ?: privateFile ?: remote?.coverUrl?.takeIf { Uri.parse(it).scheme == "https" }
         }
     }
-    GridCoverImage(image, book.title, book.local.isNotEmpty(), item.progress, slotHeight)
+    GridCoverImage(image, book.title, item.reading?.book?.filename ?: book.local.firstOrNull()?.filename ?: book.cloudFilename.orEmpty(), slotHeight)
 }
 
 @Composable
-internal fun GridCoverImage(image: Any?, title: String, offline: Boolean, progress: Double?, slotHeight: Dp) {
+internal fun GridCoverImage(image: Any?, title: String, filename: String, slotHeight: Dp) {
     val context = LocalContext.current
     val palette = MaterialTheme.colorScheme
     BoxWithConstraints(Modifier.fillMaxWidth().height(slotHeight).clip(RoundedCornerShape(10.dp))) {
@@ -80,20 +80,13 @@ internal fun GridCoverImage(image: Any?, title: String, offline: Boolean, progre
                     fontSize=12.sp, lineHeight=17.sp, maxLines=3, overflow=TextOverflow.Ellipsis)
             }
         }
-        if (offline && maxWidth >= 34.dp && maxHeight >= 22.dp) {
+        if (filename.isNotBlank() && maxWidth >= 34.dp && maxHeight >= 22.dp) {
             val fontScale = LocalDensity.current.fontScale
-            Text("EPUB", Modifier.align(Alignment.TopEnd).padding(4.dp)
+            Text(filename.substringAfterLast('.', "").uppercase().takeIf { it in setOf("PDF","MOBI","EPUB") } ?: "EPUB", Modifier.align(Alignment.TopEnd).padding(4.dp)
                 .background(Color.Black.copy(alpha=.57f), CircleShape)
                 .padding(horizontal=5.dp,vertical=1.dp), color=Color.White,
                 fontSize=(9f / fontScale.coerceAtLeast(1f)).sp,
                 lineHeight=(12f / fontScale.coerceAtLeast(1f)).sp, maxLines=1)
-        }
-        if (progress != null && progress > 0.0) {
-            Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(start=8.dp,end=8.dp, bottom=6.dp)
-                .height(2.dp).clip(CircleShape).background(Color.White.copy(alpha=.75f))) {
-                Box(Modifier.fillMaxHeight().fillMaxWidth(progress.toFloat().coerceAtMost(1f))
-                    .background(palette.primary))
-            }
         }
     }
 }

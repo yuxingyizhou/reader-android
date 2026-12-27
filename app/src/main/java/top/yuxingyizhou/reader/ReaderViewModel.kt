@@ -73,6 +73,7 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         }
     }
     override fun onCleared() {
+        cancelBooks()
         network.unregisterNetworkCallback(callback)
         super.onCleared()
     }
@@ -81,6 +82,11 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         network.registerDefaultNetworkCallback(callback)
         perform {
             try {
+                withContext(Dispatchers.IO){
+                    getApplication<Application>().cacheDir.listFiles()?.filter {
+                        it.name.startsWith("preview-") && it.lastModified()<System.currentTimeMillis()-86400000L
+                    }?.forEach { it.delete() }
+                }
                 if (config.getBoolean("device",false)) { device(); return@perform }
                 val stored = withContext(Dispatchers.IO) {
                     store.clearTemporaryBooks()
@@ -220,17 +226,79 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         }
     }
 
-    fun import(uri: Uri, name: String) = perform {
-        val user = current()
-        val api=user.api.takeUnless { user.account.id==DEVICE }
-        withContext(Dispatchers.IO) { store.import(user.account, uri, name, api) }
-        if(api==null) notice.value="EPUB 已加入本机书架"
-        else try {
-            update(user)
-            api.local?.schedule(true)
-            notice.value="EPUB 已上传并加入书架"
-        } catch(e:CancellationException){throw e}
-        catch(_:Exception){notice.value="已上传，书架刷新失败，请在书架重试刷新"}
+    val drafts=MutableStateFlow<List<BookDraft>>(emptyList())
+    fun cancelBooks(){
+        val old=drafts.value
+        drafts.value=emptyList()
+        old.forEach { it.discard() }
+    }
+    fun replaceDraft(book:BookDraft){
+        drafts.value=drafts.value.map { if(it.file==book.file)book else it }
+    }
+    fun prepareBooks(uris:List<Uri>) = perform {
+        val user=current()
+        val app=getApplication<Application>()
+        val seen=mutableSetOf<String>()
+        cancelBooks()
+        for(uri in uris.distinct()){
+            val draft=withContext(Dispatchers.IO){
+                val name=fileName(app,uri,uri.lastPathSegment ?: "book.epub")
+                val file=java.io.File.createTempFile("preview-","."+name.bookExt,app.cacheDir)
+                try {
+                    val hash=store.epub.read(uri).use{copyEpub(it,file)}
+                    require(name.substringAfterLast('.',"").lowercase() in setOf("epub","mobi","pdf","zip")){"请选择 EPUB、PDF 或 MOBI 文件"}
+                    require(seen.add(hash)){"本批次已包含同一文件"}
+                    val info=store.inspect(file,name)
+                    val book=BookDraft(user.account.id,file,name,hash,
+                        info.title.ifBlank{name.substringBeforeLast('.').ifBlank{"未命名图书"}}.take(120),
+                        info.author.take(100),info.intro.take(4000),info.isbn,fallback=info.title.isBlank())
+                    info.cover?.let { bmp ->book.cover.outputStream().use{bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG,85,it)} }
+                    book
+                } catch(e:CancellationException){file.delete();throw e}
+                catch(e:Exception){
+                    file.delete()
+                    BookDraft(user.account.id,file,name,"",name,"","","",problem=e.message?.takeIf{it.any{c->c in '一'..'龯'}} ?: "无法解析此文件")
+                }
+            }
+            if(active.value?.api!==user.api){draft.discard();return@perform}
+            drafts.value=drafts.value+draft
+        }
+    }
+
+    fun confirmBooks()=perform {
+        val user=current()
+        val api=user.api.takeUnless{user.account.id==DEVICE}
+        var added=0
+        for(b in drafts.value.filter{it.hash.isNotBlank()}){
+            check(b.owner==user.account.id && active.value?.api===user.api)
+            try {
+                withContext(Dispatchers.IO){
+                    val record=store.confirm(user.account,b,api)
+                    val info=org.json.JSONObject().put("category",b.category).put("isbn",b.isbn)
+                    user.api.local?.let { local ->
+                        if(local.get("draftInfo:"+b.hash)==null)local.put("draftInfo:"+b.hash,info)
+                        val id=record.entryId
+                        if(id!=null && (b.changed || b.intro.isNotBlank()) && local.get("book:"+id)==null){
+                            local.save("book:"+id,info.put("title",record.title).put("author",record.author.ifBlank{"未知作者"})
+                                .put("intro",b.intro).put("tags",org.json.JSONArray()))
+                        }
+                    }
+                }
+                drafts.value=drafts.value-b
+                b.discard()
+                added++
+            }catch(e:CancellationException){throw e}
+            catch(e:Exception){
+                replaceDraft(b.copy(problem=if(e is ApiFailure && b.name.bookExt!="epub")"上传失败，请检查服务端是否已支持该格式" else "添加失败，可重新确认"))
+                if(e is ApiFailure && e.status==401)throw e
+            }
+        }
+        if(added>0){
+            notice.value="已添加 $added 本"
+            if(api!=null)try { update(user);api.local?.schedule(true) }
+            catch(e:CancellationException){throw e}
+            catch(_:Exception){notice.value="已上传，书架刷新失败，请重试刷新"}
+        }
     }
 
     fun editBook(file: OfflineBook, title: String, author: String, intro: String, category:String,tags:String, done: () -> Unit) = perform {
@@ -238,6 +306,11 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
         val owner = user.account.id
         require(file.owner == owner && title.isNotBlank())
         check(store.shelf.editBook(owner, file.id, file.hash, title.trim(), author.trim(), intro.trim()) == 1)
+        if(file.entryId==null) withContext(Dispatchers.IO){
+            val key="draftInfo:"+file.hash
+            user.api.local?.let { db->db.put(key,(db.get(key) ?: org.json.JSONObject()).put("category",category.trim())
+                .put("tags",org.json.JSONArray(tags.split(',', '，').map{it.trim()}.filter{it.isNotBlank()}))) }
+        }
         if(file.entryId!=null && owner!=DEVICE)withContext(Dispatchers.IO){
             user.api.local?.save("book:"+file.entryId,org.json.JSONObject().put("title",title.trim())
                 .put("author",author.trim()).put("intro",intro.trim()).put("category",category.trim())
@@ -301,6 +374,7 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
     }
 
     private fun activate(user: SignedIn) {
+        cancelBooks()
         expiration?.cancel()
         if (user.api.local==null) user.api.local = LocalLibrary(getApplication(), user.account.id,
             user.api.takeUnless { user.account.id==DEVICE })

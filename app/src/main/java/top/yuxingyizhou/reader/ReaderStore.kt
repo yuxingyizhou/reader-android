@@ -2,6 +2,12 @@
 
 package top.yuxingyizhou.reader
 
+import org.readium.r2.shared.publication.epub.EpubLayout
+import org.readium.r2.shared.publication.epub.layoutOf
+import org.readium.r2.shared.publication.presentation.presentation
+import org.readium.r2.shared.util.resource.TransformingContainer
+import org.readium.r2.shared.util.resource.map
+import org.readium.r2.shared.util.Try
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
@@ -154,6 +160,29 @@ private val addOnlineHistory = object : Migration(1, 2) {
     }
 }
 
+// Apply before Readium paginates, including prefetched chapters. Never rewrite the source file.
+private val headEnd = Regex("</head\\s*>", RegexOption.IGNORE_CASE)
+private const val wrapStyle = """<style type="text/css">
+html body :is(p,li,dd,dt,blockquote,figcaption,h1,h2,h3,h4,h5,h6,span,a,em,strong,i,b,nobr,font,q,cite,small,div):not(pre *):not(svg *):not(math *) {
+  white-space: normal !important;
+  overflow-wrap: anywhere !important;
+  word-break: normal !important;
+}
+html body :is(p,li,blockquote,div,span,nobr,a):not(pre *):not(svg *):not(math *) {
+  min-width: 0 !important;
+  max-width: 100% !important;
+  box-sizing: border-box !important;
+}
+html body pre, html body pre * { white-space: pre-wrap !important; overflow-wrap: anywhere !important; }
+</style>"""
+
+private fun wrapChapter(bytes: ByteArray): ByteArray {
+    val html = try { bytes.decodeToString(throwOnInvalidSequence = true) }
+        catch (_: java.nio.charset.CharacterCodingException) { return bytes }
+    val index = headEnd.find(html)?.range?.first ?: return bytes
+    return StringBuilder(html).insert(index, wrapStyle).toString().encodeToByteArray()
+}
+
 internal class EpubFiles(context: Context) {
     private val resolver = context.contentResolver
     private val http = DefaultHttpClient()
@@ -163,7 +192,16 @@ internal class EpubFiles(context: Context) {
     suspend fun open(file: File): Publication {
         verifyArchive(file)
         val asset = retriever.retrieve(file.toUrl()).getOrElse { throw IOException("无法读取 EPUB 文件") }
-        val publication = opener.open(asset, allowUserInteraction = false).getOrElse {
+        val publication = opener.open(asset, allowUserInteraction = false, onCreatePublication = {
+            val publicationManifest = manifest
+            container = TransformingContainer(container) { url, resource ->
+                val link = publicationManifest.linkWithHref(url)
+                if (link == null || link !in publicationManifest.readingOrder ||
+                    publicationManifest.metadata.presentation.layoutOf(link) == EpubLayout.FIXED ||
+                    link.mediaType?.toString()?.contains("html") != true) resource
+                else resource.map { bytes -> Try.success(wrapChapter(bytes)) }
+            }
+        }).getOrElse {
             asset.close()
             throw IOException("无法解析 EPUB 文件")
         }
@@ -199,7 +237,7 @@ internal class EpubFiles(context: Context) {
 
 internal fun copyEpub(input: InputStream, file: File, expectedBytes: Long? = null,
                      onProgress: (Float) -> Unit = {}): String {
-    if (expectedBytes != null && expectedBytes !in 1..EPUB_LIMIT) throw IOException("单份 EPUB 最多 30 MiB")
+    if (expectedBytes != null && expectedBytes !in 1..EPUB_LIMIT) throw IOException("单份图书 最多 30 MiB")
     val hash = MessageDigest.getInstance("SHA-256")
     var size = 0L
     var reported = -1L
@@ -210,7 +248,7 @@ internal fun copyEpub(input: InputStream, file: File, expectedBytes: Long? = nul
             if (count == -1) break
             size += count
             if (size > EPUB_LIMIT || (expectedBytes != null && size > expectedBytes)) {
-                throw IOException("EPUB 大小校验失败")
+                throw IOException("图书大小校验失败")
             }
             hash.update(buffer, 0, count)
             output.write(buffer, 0, count)
@@ -220,7 +258,7 @@ internal fun copyEpub(input: InputStream, file: File, expectedBytes: Long? = nul
             }
         }
     }
-    if (size == 0L || (expectedBytes != null && size != expectedBytes)) throw IOException("EPUB 下载不完整")
+    if (size == 0L || (expectedBytes != null && size != expectedBytes)) throw IOException("图书下载不完整")
     return hash.digest().hex()
 }
 
@@ -254,7 +292,7 @@ internal class ReaderStore(context: Context) {
             }
             coroutineContext.ensureActive()
             val file = checkNotNull(pending)
-            if (api.download(remote, file, onProgress) != remote.hash) throw IOException("EPUB 的 SHA-256 校验失败")
+            if (api.download(remote, file, onProgress) != remote.hash) throw IOException("图书的 SHA-256 校验失败")
             coroutineContext.ensureActive()
             return use(file)
         } finally {
@@ -291,7 +329,7 @@ internal class ReaderStore(context: Context) {
         digest.digest().hex() == book.hash
     }.getOrDefault(false)
 
-    fun path(book: LocalBook) = File(folder(book.owner), "${book.hash}.epub")
+    fun path(book: LocalBook) = File(folder(book.owner), "${book.hash}.${book.filename.bookExt}")
     fun cover(book: LocalBook) = File(folder(book.owner), "${book.hash}.jpg").takeIf(File::isFile)
     fun remoteCover(book: ShelfBook) = File(folder(book.owner), "cover-${digest(book.privateCoverUrl ?: book.entryId)}.img")
 
@@ -321,52 +359,73 @@ internal class ReaderStore(context: Context) {
             epub.read(uri).use { copyEpub(it, pending) }
         }
 
+    suspend fun confirm(account:Account,draft:BookDraft,api:ReaderApi?):LocalBook =
+        install(account,draft.name,uploadTo=api,draft=draft) { pending ->
+            draft.file.inputStream().use { copyEpub(it,pending) }.also { require(it==draft.hash) }
+        }
+
+    suspend fun inspect(file:File,name:String):BookInfo = when(name.bookExt){
+        "pdf" -> file.pdf().use {
+            require(it.pageCount>0){"PDF 没有可读页面"}
+            BookInfo(cover=it.renderPage(0,300))
+        }
+        "mobi" -> readMobi(file).let {
+            BookInfo(it.title.take(120),it.author.take(100),isbn=it.isbn,cover=it.bitmap(file,it.cover,300))
+        }
+        else -> {
+            val pub=epub.open(file)
+            try {
+                BookInfo(pub.metadata.title.orEmpty().take(200),
+                    pub.metadata.authors.joinToString("、"){it.name}.take(200),
+                    pub.metadata.description?.let{ org.jsoup.Jsoup.parse(it).text().take(6000) }.orEmpty(),
+                    pub.metadata.identifier.orEmpty().substringAfterLast(':').takeIf { validIsbn(it) }.orEmpty(),
+                    pub.cover())
+            } finally { pub.close() }
+        }
+    }
+
     private suspend fun install(account: Account, filename: String, remoteBook: ShelfBook? = null,
                                 remoteId: String? = null, expectedHash: String? = null,
-                                uploadTo:ReaderApi?=null, transfer: suspend (File) -> String): LocalBook {
+                                uploadTo:ReaderApi?=null, draft:BookDraft?=null, transfer: suspend (File) -> String): LocalBook {
         val directory = folder(account.id)
-        val pending = File.createTempFile("incoming-", ".epub", directory)
+        val pending = File.createTempFile("incoming-", "."+filename.bookExt, directory)
         try {
             val hash = transfer(pending)
-            if (expectedHash != null && hash != expectedHash) throw IOException("EPUB 的 SHA-256 校验失败")
+            if (expectedHash != null && hash != expectedHash) throw IOException("图书的 SHA-256 校验失败")
             val id = remoteId ?: "local-$hash"
             val existing = shelf.file(account.id, id)?.takeIf { it.hash == hash }
             if (existing != null && valid(existing) && (uploadTo==null || existing.entryId?.let { uploadTo.local?.get("book:"+it) }!=null)) return existing
-            val publication = epub.open(pending)
-            try {
-                coroutineContext.ensureActive()
-                val safeFilename = filename.substringAfterLast('/').substringAfterLast('\\')
-                    .filterNot(Char::isISOControl).take(160).ifBlank { "book.epub" }
-                var record = existing ?: LocalBook(account.id, id, remoteBook?.entryId, remoteBook?.bookId, hash,
-                    safeFilename, publication.metadata.title?.take(200)?.takeIf(String::isNotBlank)
-                        ?: remoteBook?.title ?: safeFilename.substringBeforeLast('.'),
-                    publication.metadata.authors.joinToString("、") { it.name }.take(200)
-                        .ifBlank { remoteBook?.author.orEmpty() }, remoteBook == null,
-                    publication.metadata.description?.let { org.jsoup.Jsoup.parse(it).text().take(6000) })
-                val cover = File(directory, "$hash.jpg")
-                if (!cover.isFile) {
-                    publication.cover()?.let { bitmap ->
-                        val draft = File.createTempFile("cover-", ".part", directory)
-                        try {
-                            draft.outputStream().use { bitmap.compress(Bitmap.CompressFormat.JPEG, 86, it) }
-                            if (draft.length() > 0) draft.renameTo(cover)
-                        } finally {
-                            draft.delete()
-                        }
+            val details = inspect(pending,filename)
+            coroutineContext.ensureActive()
+            val suffix="."+filename.bookExt
+            val safeFilename=filename.substringAfterLast('/').substringAfterLast(92.toChar())
+                .filterNot(Char::isISOControl).substringBeforeLast('.').take(150).ifBlank{"book"}+suffix
+            var record = existing ?: LocalBook(account.id,id,remoteBook?.entryId,remoteBook?.bookId,hash,
+                safeFilename,draft?.title ?: details.title.ifBlank { remoteBook?.title ?: safeFilename.substringBeforeLast('.') },
+                draft?.author ?: details.author.ifBlank { remoteBook?.author.orEmpty() },remoteBook==null,
+                draft?.intro ?: details.intro,edited=draft?.changed==true)
+            val cover = File(directory, "$hash.jpg")
+            if (!cover.isFile) {
+                details.cover?.let { bitmap ->
+                    val imageFile = File.createTempFile("cover-", ".part", directory)
+                    try {
+                        imageFile.outputStream().use { bitmap.compress(Bitmap.CompressFormat.JPEG, 86, it) }
+                        if (imageFile.length() > 0) imageFile.renameTo(cover)
+                    } finally {
+                        imageFile.delete()
                     }
                 }
-                if(uploadTo!=null){
-                    val saved=uploadTo.importEpub(record,pending)
-                    record=record.copy(entryId=saved.getString("entryId"),bookId=saved.getString("bookId"),
-                        id=saved.getString("uploadId"),imported=false)
-                }
-                val final = path(record)
-                if (!pending.renameTo(final) && !valid(record)) throw IOException("无法保存 EPUB")
-                shelf.saveFile(record)
-                return record
-            } finally {
-                publication.close()
             }
+            if(uploadTo!=null){
+                val saved=uploadTo.importEpub(record,pending,draft?.isbn)
+                record=record.copy(entryId=saved.getString("entryId"),bookId=saved.getString("bookId"),
+                    id=saved.getString("uploadId"),imported=false)
+            }
+            val final = path(record)
+            if (!pending.renameTo(final) && !valid(record)) throw IOException("无法保存图书")
+            shelf.saveFile(record)
+            return record
+
         } finally {
             pending.delete()
         }

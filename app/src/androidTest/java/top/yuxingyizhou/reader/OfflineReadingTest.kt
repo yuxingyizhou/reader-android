@@ -1,5 +1,7 @@
 package top.yuxingyizhou.reader
 
+import androidx.compose.foundation.layout.safeDrawingPadding
+
 import androidx.activity.compose.setContent
 import android.content.Context
 import android.net.ConnectivityManager
@@ -54,7 +56,7 @@ class OfflineReadingTest {
             .hostOnlyDomain("reader.invalid").secure().httpOnly().path("/").build()
         val site = Server(ORIGIN, fixtureId.toString())
         val settings = context.getSharedPreferences("reader-site", 0)
-        settings.edit().putString("origin", site.origin).putString("instance", site.instance).commit()
+        settings.edit().remove("device").putString("origin", site.origin).putString("instance", site.instance).commit()
         val source = File(context.cacheDir, "reader-offline-fixture.epub")
         val second = File(context.cacheDir, "reader-offline-second.epub")
         fixture(source)
@@ -92,6 +94,63 @@ class OfflineReadingTest {
                     }
                     assertTrue("Anchor jump should align with the full page", result.get(5, java.util.concurrent.TimeUnit.SECONDS))
                 }
+                if (InstrumentationRegistry.getArguments().getString("curlMeasure")=="1") {
+                    device.waitForIdle()
+                    val w=device.displayWidth
+                    val y=device.displayHeight*2/3
+                    val samples = java.util.concurrent.ConcurrentLinkedQueue<Long>()
+                    val drawTimes = java.util.concurrent.ConcurrentLinkedQueue<Long>()
+                    val metrics = android.view.Window.OnFrameMetricsAvailableListener { _, frame, _ ->
+                        drawTimes.add(frame.getMetric(android.view.FrameMetrics.DRAW_DURATION))
+                        samples.add(frame.getMetric(android.view.FrameMetrics.TOTAL_DURATION))
+                    }
+                    it.onActivity { host ->
+                        host.window.addOnFrameMetricsAvailableListener(metrics, android.os.Handler(host.mainLooper))
+                    }
+                    repeat(3) {
+                        device.swipe(w*9/10,y,w/5,y-60,45)
+                        android.os.SystemClock.sleep(950)
+                        device.swipe(w/10,y,w*4/5,y-60,16)
+                        android.os.SystemClock.sleep(950)
+                    }
+                    it.onActivity { host -> host.window.removeOnFrameMetricsAvailableListener(metrics) }
+                    val times = samples.filter { it > 0 }.sorted()
+                    assertTrue(times.isNotEmpty())
+                    val draws = drawTimes.sorted()
+                    android.util.Log.i("ReaderFrames", "n=" + times.size + " p50us=" + times[times.size/2]/1000 +
+                        " drawP95us=" + draws[draws.size*95/100]/1000 + " p95us=" + times[times.size*95/100]/1000 + " over16ms=" + times.count { it > 16_666_667L })
+                    verifyPage(true)
+                    val paragraph = requireNotNull(device.wait(Until.findObject(By.textContains("一册用来检查")),5000))
+                    val bounds = paragraph.visibleBounds
+                    val pressX = bounds.left + bounds.width()/5
+                    val pressY = bounds.top + bounds.height()/4
+                    val started = android.os.SystemClock.uptimeMillis()
+                    fun press(action: Int, x: Int) {
+                        val event = android.view.MotionEvent.obtain(started, android.os.SystemClock.uptimeMillis(),
+                            action, x.toFloat(), pressY.toFloat(), 0)
+                        instrumentation.sendPointerSync(event)
+                        event.recycle()
+                    }
+                    press(0,pressX)
+                    android.os.SystemClock.sleep(android.view.ViewConfiguration.getLongPressTimeout()+300L)
+                    press(2,pressX+w/4)
+                    press(1,pressX+w/4)
+                    verifyPage(true)
+                    val selection = java.util.concurrent.CompletableFuture<Boolean>()
+                    it.onActivity { host ->
+                        checkNotNull(findBookWebView(host.window.decorView)).evaluateJavascript(
+                            "window.getSelection().toString().length > 0") { value -> selection.complete(value=="true") }
+                    }
+                    assertTrue("Long press should select text",selection.get(5,java.util.concurrent.TimeUnit.SECONDS))
+                    device.click(w/2,pressY)
+                    device.waitForIdle()
+                    // A second swipe during animation must not bypass the page-turn guard.
+                    device.swipe(w*9/10,y,w/5,y,10)
+                    device.swipe(w*9/10,y,w/5,y,10)
+                    verifyPage(false)
+                    device.swipe(w/10,y,w*4/5,y,20)
+                    verifyPage(true)
+                }
                 if (InstrumentationRegistry.getArguments().getString("readerVisual")=="1") {
                     assertTrue(device.wait(Until.hasObject(By.text("查看脚注")), 6000))
                     val down=android.os.SystemClock.uptimeMillis()
@@ -101,32 +160,70 @@ class OfflineReadingTest {
                         instrumentation.sendPointerSync(event)
                         event.recycle()
                     }
-                    touch(0,.96f,.75f)
-                    touch(2,.84f,.73f)
+                    touch(0,.91f,.75f)
+                    touch(2,.78f,.73f)
                     touch(2,.32f,.64f)
                     image("reader-corner.png")
-                    touch(2,.92f,.75f)
-                    touch(1,.92f,.75f)
+                    touch(2,.90f,.75f)
+                    touch(1,.90f,.75f)
                     verifyPage(true)
+                }
+                device.wait(Until.findObject(By.text("Got it")),2000)?.click()
+                if (InstrumentationRegistry.getArguments().getString("wrapPreview") == "1") {
+                    assertTrue(device.wait(Until.hasObject(By.text("查看脚注")), 6000))
+                    device.waitForIdle()
+                    fun shot(name: String) {
+                        android.os.SystemClock.sleep(650)
+                        device.takeScreenshot(File(context.cacheDir, name))
+                    }
+                    shot("wrap.png")
+                    device.click(device.displayWidth/2,device.displayHeight/2)
+                    assertTrue(device.wait(Until.hasObject(By.text("目录")),5000))
+                    shot("tools.png")
+                    assertTrue(device.findObject(By.desc("返回书架")).visibleBounds.centerY() <= 36 * context.resources.displayMetrics.density)
+                    device.click(device.displayWidth/2,device.displayHeight/2)
+                    device.waitForIdle()
                 }
                 tap("查看脚注")
                 assertTrue(device.wait(Until.hasObject(By.text("返回正文")), 6000))
                 verifyPage(false)
+                assertTrue(device.wait(Until.hasObject(By.text("返回原文")), 6000))
+                image("note-open.png")
+                tap("返回原文")
+                verifyPage(true)
+                image("note-return.png")
+                tap("跨章注释")
+                await { location(store, alice) == "two.xhtml" }
+                assertTrue(device.wait(Until.hasObject(By.text("返回原文")), 6000))
+                image("note-cross-test.png")
+                device.pressBack()
+                await { location(store, alice) == "one.xhtml" }
+                verifyPage(true)
+                tap("查看脚注")
                 tap("返回正文")
                 verifyPage(true)
                 assertTrue(device.wait(Until.hasObject(By.text("查看脚注")), 6000))
+                fun toolbar() {
+                    device.waitForIdle()
+                    if (!device.hasObject(By.text("目录"))) device.click(device.displayWidth/2,device.displayHeight/2)
+                    device.waitForIdle()
+
+                    assertTrue(device.wait(Until.hasObject(By.text("目录")), 5000))
+                }
+                toolbar()
                 tap("目录")
                 tap("第二章")
                 await { location(store, alice) == "two.xhtml" }
                 it.recreate()
-                assertTrue(device.wait(Until.hasObject(By.text("目录")), 15_000))
+                assertTrue(device.wait(Until.hasObject(By.textContains("一册用来检查")), 15000))
+                toolbar()
                 await { location(store, alice) == "two.xhtml" }
                 tap("排版")
                 tap("暖白")
                 device.findObjects(By.text("+")).first().click()
                 assertTrue(device.hasObject(By.text("仿真翻页")))
                 tap("完成")
-                tap("收起")
+                device.click(device.displayWidth/2,device.displayHeight/2)
                 assertTrue(device.wait(Until.gone(By.text("目录")), 10_000))
                 image("reader-immersive.png")
                 device.click(device.displayWidth / 2, device.displayHeight / 2)
@@ -136,8 +233,26 @@ class OfflineReadingTest {
                 device.swipe(device.displayWidth * 4 / 5, middle, device.displayWidth * 7 / 10, middle, 20)
                 android.os.SystemClock.sleep(900)
                 assertEquals("two.xhtml", location(store, alice))
-                device.swipe(device.displayWidth * 4 / 5, middle, device.displayWidth / 5, middle, 10)
+                if (InstrumentationRegistry.getArguments().getString("readerVisual") == "1") {
+                    val down = android.os.SystemClock.uptimeMillis()
+                    fun edge(action: Int, x: Float, y: Float) {
+                        val event = android.view.MotionEvent.obtain(down, android.os.SystemClock.uptimeMillis(),
+                            action, device.displayWidth*x, device.displayHeight*y, 0)
+                        instrumentation.sendPointerSync(event)
+                        event.recycle()
+                    }
+                    edge(0,.91f,.72f)
+                    edge(2,.73f,.66f)
+                    edge(2,.34f,.57f)
+                    image("chapter-fold.png")
+                    assertEquals("two.xhtml", location(store, alice))
+                    edge(1,.32f,.56f)
+                } else device.swipe(device.displayWidth * 4 / 5, middle, device.displayWidth / 5, middle, 10)
                 await { location(store, alice) == "three.xhtml" }
+                android.os.SystemClock.sleep(500)
+                device.swipe(device.displayWidth * 4 / 5, middle, device.displayWidth / 5, middle, 10)
+                android.os.SystemClock.sleep(500)
+                assertEquals("three.xhtml", location(store, alice))
             }
             fixture(second, "Reader 书架样书")
             store.import(alice, Uri.fromFile(second), "second-fixture.epub")
@@ -146,7 +261,10 @@ class OfflineReadingTest {
                 assertFalse(device.hasObject(By.text("Reader 书架样书")))
                 image("reader-home.png")
                 tap("继续阅读")
-                assertTrue(device.wait(Until.hasObject(By.text("目录")), 15_000))
+                assertTrue(device.wait(Until.hasObject(By.textContains("一册用来检查")),15000))
+                device.waitForIdle()
+                device.click(device.displayWidth/2,device.displayHeight/2)
+                device.wait(Until.findObject(By.desc("更多")),5000).click()
                 tap("上一页")
                 await { location(store, alice) == "two.xhtml" }
                 device.pressBack()
@@ -396,7 +514,7 @@ class OfflineReadingTest {
                 host.setContent {
                     val open = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
                     if (open.value) EpubReader(host,model,user,target) {}
-                    else androidx.compose.material3.Button(onClick={open.value=true}) {
+                    else androidx.compose.material3.Button(onClick={open.value=true},modifier=androidx.compose.ui.Modifier.safeDrawingPadding()) {
                         androidx.compose.material3.Text("打开测试 EPUB")
                     }
                 }
@@ -479,11 +597,14 @@ internal fun fixture(file: File, bookTitle: String = "Reader 离线验收", extr
           </html>
         """.trimIndent())
         for ((path, title) in listOf("one" to "第一章", "two" to "第二章", "three" to "第三章")) {
-            val notes = if (path == "one") """<p><a id="ref" href="#note">查看脚注</a></p>
+            val notes = if (path == "one") """<p><a id="ref" href="#note">查看脚注</a>　<a href="two.xhtml#endnote">跨章注释</a></p><p>我仍然记得一句标语：<span style="white-space:nowrap">Are you man enough to be a woman？</span></p>
+                <p>当游行结束于勃兰登堡门附近后，我们没走两步就踏入了“欧洲被害犹太人纪念碑”<span id="long" style="white-space:nowrap">（Memorial to the Murdered Jews of Europe）</span>。</p>
+                <p>那是柏林市中心一片灰色“墓地”，在这炎热的仲夏，数以千计的混凝土碑高高低低矗立在线条分明的间隔中。</p>
+                <svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><rect width="120" height="40" fill="#668877"/></svg>
                 ${"<p>这是一段将注释放到下一页的正文，用于验证分页定位。</p>".repeat(24)}<p><a id="note" href="#ref">返回正文</a></p>""" else ""
             add("$path.xhtml",
                 """<html xmlns="http://www.w3.org/1999/xhtml" lang="zh-CN"><head><title>$title</title></head>
-                    <body><h1>$title</h1><p>一册用来检查断网后仍然可以打开的中文样书。</p>$notes</body></html>""")
+                    <body><h1 id="endnote">$title</h1><p>一册用来检查断网后仍然可以打开的中文样书。</p>$notes</body></html>""")
         }
     }
 }

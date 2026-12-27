@@ -1,6 +1,11 @@
 package top.yuxingyizhou.reader
 
 import android.content.Context
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.ui.input.nestedscroll.*
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.BorderStroke
@@ -84,15 +89,56 @@ internal fun Bookshelf(section: ShelfSection, changeSection: (ShelfSection) -> U
             else -> 24.dp
         }
         val compactToolbar = tablet && maxWidth >= 580.dp * scale.coerceAtLeast(1f)
+        var hidden by rememberSaveable { mutableStateOf(false) }
+        val compact = booksTab && hidden
+        val threshold = with(LocalDensity.current) { 36.dp.toPx() }
+        val folding = remember(grid, threshold) {
+            object : NestedScrollConnection {
+                var distance = 0f
+                override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                    val dy = available.y
+                    if (source == NestedScrollSource.UserInput && (dy > 0 || grid.canScrollForward)) {
+                        if (distance * dy < 0) distance = 0f
+                        distance += dy
+                        if (kotlin.math.abs(distance) >= threshold) {
+                            hidden = dy < 0
+                            distance = 0f
+                        }
+                    }
+                    return Offset.Zero
+                }
+            }
+        }
+        val atStart by remember(grid) { derivedStateOf { !grid.canScrollBackward && !grid.isScrollInProgress } }
+        LaunchedEffect(atStart, downloads, order) { if (atStart) hidden = false }
         Column(Modifier.fillMaxWidth().padding(horizontal = margin)) {
+            if (compact) {
+                var more by remember { mutableStateOf(false) }
+                Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) { ShelfTabs(section, changeSection) }
+                    IconButton(search) { Icon(Icons.Default.Search, "搜索图书") }
+                    IconButton(importBook, enabled = !busy) { Icon(Icons.Default.Add, "添加图书") }
+                    Box {
+                        IconButton({ more = true }) { Icon(Icons.Default.MoreVert, "更多书架操作") }
+                        DropdownMenu(more, { more = false }) {
+                            DropdownMenuItem({ Text(if(downloads) "全部图书" else "离线下载") }, { more=false; changeDownloads(!downloads) })
+                            BookOrder.entries.forEach { choice ->
+                                DropdownMenuItem({ Text(choice.label) }, { more=false; changeOrder(choice) })
+                            }
+                            DropdownMenuItem({ Text("刷新书架") }, { more=false; refresh() }, enabled=!busy)
+                        }
+                    }
+                }
+            } else {
             Row(Modifier.fillMaxWidth().padding(top = if (booksTab) 4.dp else 15.dp, bottom = if (booksTab) 0.dp else 7.dp), verticalAlignment = Alignment.CenterVertically) {
                 PageTitle("我的书架", Modifier.weight(1f))
                 IconButton(search) { Icon(Icons.Default.Search, "搜索图书") }
                 if (section == ShelfSection.BOOKS) {
-                    IconButton(importBook, enabled = !busy) { Icon(Icons.Default.Add, "导入 EPUB") }
+                    IconButton(importBook, enabled = !busy) { Icon(Icons.Default.Add, "添加图书") }
                 }
             }
             if (!compactToolbar) ShelfTabs(section, changeSection)
+            }
 
             if (section == ShelfSection.FAVORITES) {
                 LazyColumn(state = savedList, modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -125,13 +171,21 @@ internal fun Bookshelf(section: ShelfSection, changeSection: (ShelfSection) -> U
                         BookOrder.RECENT -> candidates.sortedByDescending { it.lastReadAt ?: 0L }
                     }
                 }
+                val inlineCount = this@BoxWithConstraints.maxWidth >= (if (compactToolbar) 620.dp else 360.dp) * scale.coerceAtLeast(1f)
+                val countLabel: @Composable () -> Unit = {
+                    Row {
+                        Text(if (downloads) "本机图书" else "全部图书", fontSize = 13.sp, color = palette.onSurfaceVariant)
+                        Text(" · ${visible.size} 本", fontSize = 13.sp, color = palette.onSurfaceVariant)
+                    }
+                }
                 var sortMenu by remember { mutableStateOf(false) }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = if (compactToolbar) Arrangement.spacedBy(16.dp) else Arrangement.SpaceBetween,
+                if (!compact) Row(Modifier.fillMaxWidth(), horizontalArrangement = if (compactToolbar) Arrangement.spacedBy(16.dp) else Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically) {
                     if (compactToolbar) {
                         ShelfTabs(section, changeSection)
                         Box(Modifier.weight(1f))
                     }
+                    if (inlineCount) countLabel()
                     TextButton(onClick = { changeDownloads(!downloads) }) {
                         Text("离线下载", fontWeight = if (downloads) FontWeight.Bold else FontWeight.Normal)
                     }
@@ -149,10 +203,7 @@ internal fun Bookshelf(section: ShelfSection, changeSection: (ShelfSection) -> U
                     IconButton(refresh, enabled = !busy) { Icon(Icons.Default.Refresh, "刷新书架") }
                 }
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                Row(Modifier.padding(top = if (tablet) 6.dp else 0.dp, bottom = if (tablet) 14.dp else 10.dp)) {
-                    Text(if (downloads) "本机图书" else "全部图书", fontSize = 13.sp, color = palette.onSurfaceVariant)
-                    Text(" · ${visible.size} 本", fontSize = 13.sp, color = palette.onSurfaceVariant)
-                }
+                if (!compact && !inlineCount) Box(Modifier.padding(bottom=10.dp)) { countLabel() }
                 val available = this@BoxWithConstraints.maxWidth - margin * 2
                 val gap = if (tablet) 20.dp else 15.dp
                 val columns = when {
@@ -162,7 +213,7 @@ internal fun Bookshelf(section: ShelfSection, changeSection: (ShelfSection) -> U
                 }
                 val slotHeight = ((available - gap * (columns - 1)) / columns) * 4f / 3f
                 LazyVerticalGrid(columns = GridCells.Fixed(columns), state = grid,
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    modifier = Modifier.nestedScroll(folding).weight(1f).fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(if (tablet) 24.dp else 20.dp),
                     horizontalArrangement = Arrangement.spacedBy(gap)) {
                     if (visible.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
@@ -296,7 +347,7 @@ internal fun ReaderSettings(account: Account, local: LocalLibrary?, busy: Boolea
         SectionCard {
             SettingRow("离线下载", "查看本机图书", action = downloads)
             HorizontalDivider(Modifier.padding(horizontal = 15.dp))
-            SettingRow("导入 EPUB", "从手机选择文件", enabled = !busy, action = importBook)
+            SettingRow("添加图书", "从手机选择文件", enabled = !busy, action = importBook)
             HorizontalDivider(Modifier.padding(horizontal = 15.dp))
             SettingRow("RSS 订阅", "订阅源和 OPML 导入", action = rss)
         }

@@ -260,12 +260,18 @@ internal class ReaderApi(initial: List<Cookie> = emptyList(), transport: OkHttpC
             })
         }
 
-    fun importEpub(local:LocalBook,file:File):JSONObject {
+    fun importEpub(local:LocalBook,file:File,isbn:String?=null):JSONObject {
         val info=JSONObject().put("filename",local.filename).put("hash",local.hash)
             .put("title",local.title.take(120)).put("author",local.author.ifBlank{"未知作者"}.take(100))
+        if(isbn!=null && validIsbn(isbn))info.put("isbn",isbn.replace("-","").replace(" ","").uppercase())
         val metadata=android.util.Base64.encodeToString(info.toString().encodeToByteArray(),android.util.Base64.NO_WRAP)
+        val mime=when(local.filename.bookExt){
+            "pdf" -> "application/pdf"
+            "mobi" -> "application/x-mobipocket-ebook"
+            else -> "application/epub+zip"
+        }
         val request=request("/api/local/epub",emptyMap()).header("Origin",origin).header("X-Reader-Book",metadata)
-            .post(file.asRequestBody("application/epub+zip".toMediaType())).build()
+            .post(file.asRequestBody(mime.toMediaType())).build()
         return execute(request,180).use { JSONObject(checkNotNull(it.body).string()) }
     }
 

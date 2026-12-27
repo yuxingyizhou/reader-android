@@ -31,7 +31,7 @@ class ShelfGridTest {
                 host.setContent {
                     MaterialTheme {
                         Column(Modifier.systemBarsPadding().width(100.dp)) {
-                            GridCoverImage(cover.value,"占位",true,.5,133.dp)
+                            GridCoverImage(cover.value,"占位","book.epub",133.dp)
                             Text("位置检查")
                         }
                     }
@@ -121,6 +121,7 @@ class ShelfGridTest {
             find("书名 ▾")
             device.swipe(device.displayWidth/2,device.displayHeight*4/5,device.displayWidth/2,device.displayHeight/3,20)
             device.waitForIdle()
+            assertTrue(device.wait(Until.hasObject(By.desc("更多书架操作")),5000))
             inst.runOnMainSync { assertTrue(grid.firstVisibleItemIndex>0 || grid.firstVisibleItemScrollOffset>0) }
         }
     }
