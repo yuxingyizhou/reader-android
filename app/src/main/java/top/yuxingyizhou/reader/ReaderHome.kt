@@ -1,7 +1,29 @@
 package top.yuxingyizhou.reader
 
 import android.net.ConnectivityManager
-import androidx.compose.animation.animateColorAsState
+import android.content.Context
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.pager.PageSize
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalDensity
+import androidx.core.graphics.drawable.toBitmap
+import coil.imageLoader
+import coil.request.ImageRequest
+import coil.request.SuccessResult
+import coil.size.Scale
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlin.math.abs
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -13,7 +35,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -140,10 +161,9 @@ internal fun ReaderHome(books: List<HomeBook>, api: ReaderApi, store: ReaderStor
         }
         val days = activity
         if (days != null) {
-            if (cached) Text("上次同步的阅读统计", fontSize = 12.sp)
-            ReadingWeek(days)
+            ReadingWeek(days, cached)
         } else {
-            Surface(Modifier.padding(top = 19.dp, bottom = 22.dp).fillMaxWidth(),
+            Surface(Modifier.padding(top = 19.dp, bottom = 22.dp).fillMaxWidth().heightIn(min = 136.dp),
                 shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceVariant,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
                 Row(Modifier.padding(horizontal = 18.dp, vertical = 15.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -164,75 +184,155 @@ private fun HomeCovers(books: List<HomeBook>, api: ReaderApi, store: ReaderStore
                        open: (HomeBook, Boolean) -> Unit) {
     val pager = rememberPagerState { books.size }
     val coroutine = rememberCoroutineScope()
-    val activeIndex = pager.currentPage.coerceIn(0, books.lastIndex)
+    val activeIndex = pager.settledPage.coerceIn(books.indices)
     val active = books[activeIndex]
-    val colors = remember { androidx.compose.runtime.mutableStateMapOf<String, Color>() }
-    val coverTone = colors[active.key] ?: fallbackCoverColor(active.display.title)
-    val tone by animateColorAsState(coverTone, label = "书封颜色")
     val paper = MaterialTheme.colorScheme.surface
-    val scene = RoundedCornerShape(26.dp)
-    Surface(Modifier.fillMaxWidth(), color = paper, shape = scene,
+    Surface(Modifier.fillMaxWidth(), color = paper, shape = RoundedCornerShape(26.dp),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
-        Column(Modifier.background(Brush.verticalGradient(
-            listOf(lerp(paper, tone, .25f), lerp(paper, tone, .13f), paper))), horizontalAlignment = Alignment.CenterHorizontally) {
-            HorizontalPager(state = pager, key = { books[it].key }, modifier = Modifier.fillMaxWidth()) { page ->
-                val book = books[page]
-                val neighborIndex = if (page < books.lastIndex) page + 1 else page - 1
-                val neighbor = books.getOrNull(neighborIndex)
-                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                    BoxWithConstraints(Modifier.fillMaxWidth().height(254.dp), contentAlignment = Alignment.Center) {
-                        val width = (maxWidth * .46f).coerceIn(94.dp, 160.dp)
-                        val binding = RoundedCornerShape(topStart = 3.dp, bottomStart = 3.dp, topEnd = 8.dp, bottomEnd = 8.dp)
-                        val direction = if (neighborIndex > page) 1 else -1
-                        if (neighbor != null) {
-                            ShelfCover(neighbor.display, api, store, Modifier.width(width * .76f)
-                                .offset(x = width * .67f * direction, y = 16.dp)
-                                .graphicsLayer { rotationZ = 11f * direction; alpha = .8f }
-                                .shadow(9.dp, binding))
-                        }
-                        Box(Modifier.shadow(18.dp, binding).clip(binding)
-                            .clickable(onClickLabel = "打开书籍详情") { open(book, false) }) {
-                            ShelfCover(book.display, api, store, Modifier.width(width)) { colors[book.key] = it }
-                            Box(Modifier.matchParentSize().background(Brush.horizontalGradient(
-                                0f to Color.Black.copy(alpha = .18f), .045f to Color.White.copy(alpha = .15f),
-                                .095f to Color.Transparent, 1f to Color.Transparent)))
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val width = (maxWidth * .46f).coerceAtMost(160.dp)
+            val pixels = with(LocalDensity.current) { width.roundToPx().coerceAtLeast(1) }
+            val art = remember(api, store, pixels) { mutableStateMapOf<DisplayBook, HomeArt>() }
+            val context = LocalContext.current
+            val covers = remember(books) { books.map { it.display } }
+            // Only a resting pager may start loads. Pager precomposition itself never requests images.
+            LaunchedEffect(covers, pager, store, pixels, api) {
+                val pending = mutableSetOf<DisplayBook>()
+                snapshotFlow { if (pager.isScrollInProgress) null else pager.settledPage }
+                    .collectLatest { center ->
+                        if (center == null) return@collectLatest
+                        delay(90)
+                        val keep = (center-3..center+3).mapNotNull(covers::getOrNull)
+                        art.keys.retainAll(keep.toSet())
+                        for (index in listOf(center, center-1, center+1)) {
+                            val book = covers.getOrNull(index) ?: continue
+                            if (book in art || !pending.add(book)) continue
+                            // Let an existing load finish across gestures, without starting a duplicate.
+                            this@LaunchedEffect.launch {
+                                try {
+                                    val loaded = loadHomeArt(context, book, api, store, pixels) ?: return@launch
+                                    if (abs(index - pager.settledPage) <= 3) {
+                                        art[book] = loaded
+                                        loaded.reveal.animateTo(1f, tween(150))
+                                    }
+                                } finally {
+                                    pending.remove(book)
+                                }
+                            }
                         }
                     }
+            }
+            fun tone(index: Int): Color {
+                val book = covers[index.coerceIn(covers.indices)]
+                val base = fallbackCoverColor(book.title)
+                val loaded = art[book] ?: return base
+                return lerp(base, loaded.tone ?: base, loaded.reveal.value)
+            }
+            Column(Modifier.fillMaxWidth().drawBehind {
+                val page = pager.currentPage
+                val offset = pager.currentPageOffsetFraction
+                val color = lerp(tone(page), tone(page + if (offset < 0) -1 else 1), abs(offset).coerceAtMost(1f))
+                drawRect(Brush.verticalGradient(listOf(lerp(paper, color, .25f), lerp(paper, color, .13f), paper)))
+            }, horizontalAlignment = Alignment.CenterHorizontally) {
+                val inset = ((this@BoxWithConstraints.maxWidth - width) / 2).coerceAtMost(114.dp)
+                HorizontalPager(state = pager, key = { books[it].key }, pageSize = PageSize.Fixed(width),
+                    contentPadding = PaddingValues(horizontal = inset), beyondViewportPageCount = 1,
+                    modifier = Modifier.width(width + inset * 2).height(254.dp)) { page ->
+                    val book = books[page]
+                    val binding = RoundedCornerShape(topStart = 3.dp, bottomStart = 3.dp, topEnd = 8.dp, bottomEnd = 8.dp)
+                    Box(Modifier.fillMaxWidth().aspectRatio(.71f).graphicsLayer {
+                        // Pager supplies the horizontal movement. Transform only the rendered layer.
+                        val distance = (page - pager.currentPage - pager.currentPageOffsetFraction).coerceIn(-1f, 1f)
+                        val side = abs(distance)
+                        scaleX = 1f - .18f * side
+                        scaleY = scaleX
+                        rotationZ = 4f * distance
+                        translationY = 10.dp.toPx() * side
+                        alpha = 1f - .18f * side
+                    }.shadow(5.dp, binding).clip(binding).background(fallbackCoverColor(book.display.title))
+                        .clickable(onClickLabel = "打开书籍详情") { open(book, false) },
+                        contentAlignment = Alignment.Center) {
+                        val cover = art[book.display]
+                        if (cover != null) {
+                            Image(cover.image, contentDescription = book.display.title, modifier = Modifier.fillMaxSize().graphicsLayer { alpha = cover.reveal.value })
+                        } else {
+                            Text(book.display.title, Modifier.padding(7.dp), color = Color.White, textAlign = TextAlign.Center,
+                                fontFamily = FontFamily.Serif, fontSize = 14.sp, maxLines = 3,
+                                overflow = TextOverflow.Ellipsis, lineHeight = 17.sp)
+                        }
+                        Box(Modifier.matchParentSize().background(Brush.horizontalGradient(
+                            0f to Color.Black.copy(alpha = .18f), .045f to Color.White.copy(alpha = .15f),
+                            .095f to Color.Transparent, 1f to Color.Transparent)))
+                    }
+                }
+                Box(Modifier.height(30.dp), contentAlignment = Alignment.Center) {
                     if (books.size in 2..6) {
-                        Row(horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
                             books.forEachIndexed { index, target ->
                                 Box(Modifier.size(33.dp, 30.dp).clickable(onClickLabel = "切换到${target.display.title}") {
                                     coroutine.launch { pager.animateScrollToPage(index) }
                                 }, contentAlignment = Alignment.Center) {
-                                    Box(Modifier.size(if (index == page) 18.dp else 6.dp, 5.dp)
+                                    val selected = index == activeIndex
+                                    Box(Modifier.size(if (selected) 18.dp else 6.dp, 5.dp)
                                         .background(MaterialTheme.colorScheme.primary.copy(alpha =
-                                            if (index == page) 1f else .35f), CircleShape))
+                                            if (selected) 1f else .35f), CircleShape))
                                 }
                             }
                         }
                     } else if (books.size > 6) {
-                        Text("${page + 1} / ${books.size}", style = MaterialTheme.typography.labelMedium)
+                        Text("${activeIndex + 1} / ${books.size}", style = MaterialTheme.typography.labelMedium)
                     }
-                    Text(book.display.title, modifier = Modifier.padding(horizontal = 18.dp, vertical = 3.dp),
-                        fontFamily = FontFamily.Serif, fontSize = 23.sp, lineHeight = 29.sp, fontWeight = FontWeight.SemiBold,
-                        maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
-                    val meta = listOfNotNull(book.display.author.takeIf(String::isNotBlank),
-                        book.progress?.let { "已读 ${(it * 100).roundToInt().coerceAtMost(99)}%" })
-                    if (meta.isNotEmpty()) Text(meta.joinToString(" · "), Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
-                        fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
-                    Button(onClick = { open(book, true) }, enabled = !openingBook,
-                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 16.dp).fillMaxWidth()) {
-                        Text("继续阅读")
+                }
+                val density = LocalDensity.current
+                Box(Modifier.padding(horizontal = 18.dp).height(with(density) { 66.sp.toDp() }),
+                    contentAlignment = Alignment.Center) {
+                    Text(active.display.title, fontFamily = FontFamily.Serif, fontSize = 23.sp, lineHeight = 29.sp,
+                        fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center)
+                }
+                Row(Modifier.padding(horizontal = 14.dp).height(with(density) { 28.sp.toDp() }),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+                    val author = active.display.author
+                    val color = MaterialTheme.colorScheme.onSurfaceVariant
+                    if (author.isNotBlank()) Text(author, Modifier.weight(1f, fill = false), fontSize = 13.sp,
+                        color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    active.progress?.let {
+                        val prefix = if (author.isBlank()) "" else " · "
+                        Text(prefix + "已读 ${(it * 100).roundToInt().coerceAtMost(99)}%", fontSize = 13.sp,
+                            color = color, maxLines = 1)
                     }
+                }
+                Button(onClick = { open(active, true) }, enabled = !openingBook,
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 16.dp).fillMaxWidth()) {
+                    Text("继续阅读")
                 }
             }
         }
     }
 }
 
+private data class HomeArt(val image: ImageBitmap, val tone: Color?, val reveal: Animatable<Float, androidx.compose.animation.core.AnimationVector1D> = Animatable(0f))
+
+private suspend fun loadHomeArt(context: Context, book: DisplayBook, api: ReaderApi, store: ReaderStore,
+                                pixels: Int): HomeArt? = withContext(Dispatchers.IO) {
+    val remote = book.remote
+    val local = book.local.firstNotNullOfOrNull { store.cover(it.fileRecord()) }
+    val privateFile = if (local == null && remote?.privateCoverUrl != null) {
+        try { store.cachedCover(remote, api) }
+        catch (e: CancellationException) { throw e }
+        catch (_: Exception) { null }
+    } else null
+    val source = local ?: privateFile ?: remote?.coverUrl?.takeIf { it.startsWith("https://") }
+        ?: return@withContext null
+    val request = ImageRequest.Builder(context).data(source).size(pixels, (pixels / .71f).roundToInt())
+        .scale(Scale.FIT).allowHardware(false).build()
+    val result = context.imageLoader.execute(request) as? SuccessResult ?: return@withContext null
+    val bitmap = result.drawable.toBitmap()
+    HomeArt(bitmap.asImageBitmap(), coverSwatch(bitmap))
+}
+
 @Composable
-private fun ReadingWeek(secondsByDay: Map<String, Int>) {
+private fun ReadingWeek(secondsByDay: Map<String, Int>, cached: Boolean) {
     val today = LocalDate.now(ZoneId.of("Asia/Shanghai"))
     val days = (6 downTo 0).map { today.minusDays(it.toLong()) }
     val seconds = days.map { secondsByDay[it.toString()] ?: 0 }
@@ -240,15 +340,15 @@ private fun ReadingWeek(secondsByDay: Map<String, Int>) {
     val activeDays = seconds.count { it > 0 }
     val minutes = seconds.sumOf(Int::toLong) / 60
     val labels = listOf("一", "二", "三", "四", "五", "六", "日")
-    Surface(Modifier.padding(top = 19.dp, bottom = 22.dp).fillMaxWidth(),
+    Surface(Modifier.padding(top = 19.dp, bottom = 22.dp).fillMaxWidth().heightIn(min = 136.dp),
         shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceVariant,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
         Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
-            Text("近 7 天阅读", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
+            Text(if (cached) "近 7 天阅读 · 上次同步" else "近 7 天阅读", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
             Row(Modifier.fillMaxWidth().padding(top = 9.dp), verticalAlignment = Alignment.Bottom) {
                 Column(Modifier.weight(.9f).padding(end = 5.dp)) {
                     Text(if (minutes == 0L && activeDays > 0) "不足 1 分钟" else "$minutes 分钟",
-                        fontSize = 24.sp, lineHeight = 29.sp, fontWeight = FontWeight.SemiBold)
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 24.sp, lineHeight = 29.sp, fontWeight = FontWeight.SemiBold)
                     Text("阅读了 $activeDays 天", Modifier.padding(top = 3.dp), fontSize = 12.sp)
                 }
                 Row(Modifier.weight(1.25f), horizontalArrangement = Arrangement.spacedBy(4.dp)) {

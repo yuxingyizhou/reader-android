@@ -4,7 +4,6 @@ import android.net.Uri
 import android.content.Context
 import android.net.ConnectivityManager
 import android.graphics.Bitmap
-import android.graphics.drawable.BitmapDrawable
 import android.os.Bundle
 import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
@@ -663,8 +662,7 @@ private fun BookDetail(book: DisplayBook, api: ReaderApi, model: ReaderViewModel
 }
 
 @Composable
-internal fun ShelfCover(book: DisplayBook, api: ReaderApi, store: ReaderStore, modifier: Modifier,
-                        onColor: ((Color) -> Unit)? = null) {
+internal fun ShelfCover(book: DisplayBook, api: ReaderApi, store: ReaderStore, modifier: Modifier) {
     val local = book.local.firstNotNullOfOrNull { store.cover(it.fileRecord()) }
     val remote = book.remote
     val privateImage by produceState<File?>(null, local, remote?.privateCoverUrl, remote?.owner) {
@@ -680,14 +678,14 @@ internal fun ShelfCover(book: DisplayBook, api: ReaderApi, store: ReaderStore, m
         }
     }
     val publicUrl = remote?.coverUrl?.takeIf { Uri.parse(it).scheme == "https" }
-    Cover(book.title, local ?: privateImage, publicUrl, modifier, onColor)
+    Cover(book.title, local ?: privateImage, publicUrl, modifier)
 }
 
 internal fun fallbackCoverColor(title: String) =
     Color(coverColors[Math.floorMod(title.hashCode(), coverColors.size)])
 
 @Composable
-private fun Cover(title: String, file: File?, url: String?, modifier: Modifier, onColor: ((Color) -> Unit)? = null) {
+private fun Cover(title: String, file: File?, url: String?, modifier: Modifier) {
     val context = LocalContext.current
     val image = file ?: url
     var loaded by remember(image) { mutableStateOf(false) }
@@ -698,21 +696,16 @@ private fun Cover(title: String, file: File?, url: String?, modifier: Modifier, 
                 fontSize = 14.sp, maxLines = 3, overflow = TextOverflow.Ellipsis, lineHeight = 17.sp)
         }
         if (image != null) {
-            val request = remember(image, onColor != null) {
-                ImageRequest.Builder(context).data(image).allowHardware(onColor == null).crossfade(true).build()
+            val request = remember(image) {
+                ImageRequest.Builder(context).data(image).crossfade(true).build()
             }
             AsyncImage(model = request, contentDescription = null, modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Fit, onSuccess = { result ->
-                    loaded = true
-                    if (onColor != null) (result.result.drawable as? BitmapDrawable)?.bitmap?.let { bitmap ->
-                        coverSwatch(bitmap)?.let(onColor)
-                    }
-                })
+                contentScale = ContentScale.Fit, onSuccess = { loaded = true })
         }
     }
 }
 
-private fun coverSwatch(bitmap: Bitmap): Color? {
+internal fun coverSwatch(bitmap: Bitmap): Color? {
     if (bitmap.config == Bitmap.Config.HARDWARE || bitmap.width == 0 || bitmap.height == 0) return null
     var red = 0f
     var green = 0f
